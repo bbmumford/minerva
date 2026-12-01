@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/ORBTR/aether"
-	"github.com/bbmumford/minerva/discovery"
 	"github.com/bbmumford/minerva/identity"
 	"github.com/bbmumford/minerva/persistence"
 	pmem "github.com/bbmumford/minerva/persistence/memory"
@@ -72,9 +71,10 @@ type Node struct {
 	streamMu       sync.RWMutex
 	streamHandlers map[uint64]StreamHandler
 
-	// discoverer merges all configured peer-discovery mechanisms.
-	discoverer    *discovery.MultiDiscoverer
-	discoveryDone chan struct{}
+	// discoveryDone is closed when the discovery loop returns; discoveryStops
+	// stop the discovery layers that run their own listener (startDiscovery).
+	discoveryDone  chan struct{}
+	discoveryStops []func()
 
 	// hooks are subsystems registered via AddLifecycleHook.
 	hooks        []LifecycleHook
@@ -191,7 +191,7 @@ func (n *Node) Start(ctx context.Context) error {
 	n.mu.Unlock()
 
 	// --- Discovery ---------------------------------------------------------
-	discoverers := platformDiscoverers(n.config, string(n.peerID))
+	layers := platformDiscoverers(n.config, string(n.peerID), n.identity.PrivateKey, n.peerPublicKey)
 
 	// PEX discovery — enabled only when the caller asked for it AND a Whisper
 	// engine constructed with whisper.WithPEX has been wired via
@@ -207,31 +207,12 @@ func (n *Node) Start(ctx context.Context) error {
 		} else if pexMgr := engine.PEXManager(); pexMgr == nil {
 			log.Printf("minerva: EnablePEX set but Whisper engine was not constructed with WithPEX — skipping PEX discovery")
 		} else {
-			discoverers = append(discoverers, discovery.NewPEXDiscoverer(pexMgr))
+			layers = append(layers, pexDiscoveryLayer(pexMgr, string(n.peerID)))
 		}
 	}
 
-	if len(discoverers) > 0 {
-		n.mu.Lock()
-		n.discoverer = discovery.NewMultiDiscoverer(discoverers...)
-		n.discoveryDone = make(chan struct{})
-		done := n.discoveryDone
-		disc := n.discoverer
-		n.mu.Unlock()
-
-		var pubkey [32]byte
-		copy(pubkey[:], n.identity.PublicKey)
-		self := discovery.PeerAddress{
-			PeerID:    n.peerID,
-			Pubkey:    pubkey,
-			Timestamp: nowUnix(),
-		}
-		// Advertise is best-effort — log and continue.
-		if err := disc.Advertise(runCtx, self); err != nil {
-			log.Printf("minerva: discovery advertise: %v", err)
-		}
-
-		go n.runDiscoveryLoop(runCtx, disc, done)
+	if len(layers) > 0 {
+		n.startDiscovery(runCtx, layers, discoveryInterval)
 	}
 
 	// --- Lifecycle hooks ---------------------------------------------------
@@ -245,6 +226,7 @@ func (n *Node) Start(ctx context.Context) error {
 				_ = started[i].Stop()
 			}
 			cancel()
+			n.stopDiscovery()
 			n.mu.Lock()
 			n.started = false
 			n.cancel = nil
@@ -259,47 +241,8 @@ func (n *Node) Start(ctx context.Context) error {
 
 	log.Printf("minerva: node started (peerID=%s, app=%s, relays=%d, maxPeers=%d, discoverers=%d, hooks=%d)",
 		n.peerID.Short(), n.config.AppID, len(n.config.BootstrapRelays), n.config.MaxPeers,
-		len(discoverers), len(hooks))
+		len(layers), len(hooks))
 	return nil
-}
-
-// runDiscoveryLoop consumes peer addresses from the MultiDiscoverer and feeds
-// them into the PeerManager. Runs until the context is cancelled.
-func (n *Node) runDiscoveryLoop(ctx context.Context, disc *discovery.MultiDiscoverer, done chan<- struct{}) {
-	defer close(done)
-	ch := disc.Discover(ctx)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case pa, ok := <-ch:
-			if !ok {
-				return
-			}
-			n.ingestDiscoveredPeer(pa)
-		}
-	}
-}
-
-// ingestDiscoveredPeer promotes a discovered address into the PeerManager
-// (or updates an existing record). Peers are added in the Discovered state.
-func (n *Node) ingestDiscoveredPeer(pa discovery.PeerAddress) {
-	peerID := string(pa.PeerID)
-	if peerID == "" || peerID == string(n.peerID) {
-		return
-	}
-	existing := n.peerManager.Get(peerID)
-	if existing != nil {
-		existing.Addresses = mergeAddresses(existing.Addresses, pa.Addresses)
-		return
-	}
-	peer := &Peer{
-		ID:        peerID,
-		PublicKey: pa.Pubkey,
-		State:     PeerStateDiscovered,
-		Addresses: pa.Addresses,
-	}
-	n.peerManager.Add(peer)
 }
 
 // Stop gracefully shuts down the node — stops hooks in reverse, cancels
@@ -313,7 +256,6 @@ func (n *Node) Stop() error {
 	hooks := n.startedHooks
 	n.startedHooks = nil
 	cancel := n.cancel
-	discoveryDone := n.discoveryDone
 	engine := n.whisperEngine
 	ownsEngine := n.ownsEngine
 	store := n.persistence
@@ -356,13 +298,12 @@ func (n *Node) Stop() error {
 		}
 	}
 
-	// Cancel discovery and wait for the loop to drain.
+	// Cancel discovery, wait for the loop to drain and stop the layers'
+	// listeners.
 	if cancel != nil {
 		cancel()
 	}
-	if discoveryDone != nil {
-		<-discoveryDone
-	}
+	n.stopDiscovery()
 
 	// Stop Whisper engine only if the Node owns it.
 	if engine != nil && ownsEngine {
@@ -726,6 +667,3 @@ func mergeAddresses(existing, incoming []string) []string {
 	}
 	return out
 }
-
-// nowUnix returns the current unix timestamp. Wrapped for testability.
-var nowUnix = func() int64 { return time.Now().Unix() }

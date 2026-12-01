@@ -47,7 +47,6 @@ interval, the tombstone lifetime, the peer limit) for `WithConfig`.
 | `gossip` | CRDT delta sync over per-peer HLC watermarks, rumor push, sharding and topics |
 | `identity` | key pairs and recovery mnemonics, passkeys for each platform, delegated device keys, revocation and trust |
 | `messaging` | end-to-end encrypted conversations (ratchet, sender keys), attachments, receipts, presence, edits and deletes; see [its README](messaging/README.md) |
-| `discovery` | peer discovery over DNS SRV, mDNS, peer exchange and relays |
 | `relay` | the relay client, relay authentication and relay selection |
 | `persistence` | the `Store` interface, a tiered store, and memory, file and IndexedDB backends |
 | `cache` | an LRU cache for content-addressed blobs |
@@ -64,8 +63,10 @@ not run an application yet.
 
 ## Dependencies
 
-- `github.com/ORBTR/aether` (with `adapter`, `discovery`, `websocket`): the
+- `github.com/ORBTR/aether` (with `adapter`, `health`, `websocket`): the
   node's sessions and streams.
+- `github.com/bbmumford/reach` (`discovery`): the node's discovery layers,
+  mDNS and DNS SRV natively and DNS over HTTPS in the browser.
 - `github.com/bbmumford/whisper`: the gossip engine (`gossip.CRDTStateStore`
   is its `StateStore`).
 - `github.com/bbmumford/ledger`: `crdt` and `persistence` use its record and
@@ -84,15 +85,19 @@ Importers in the ORBTR estate:
 ## Platforms and build
 
 `identity` uses cgo for the platform passkey stores on macOS and Linux and has
-a cgo-free build for every other case; `persistence/file` and the mDNS and DNS
-discoverers build everywhere but js, and `persistence/indexeddb` and the DNS
-over HTTPS discoverer only for js/wasm. A node starts the discoverers its
-platform has: mDNS and DNS SRV lookups natively; in the browser, where there
-is no multicast and no resolver, `EnableMDNS` is reported and skipped and the
-bootstrap domain is looked up over DNS over HTTPS. The module's `go` directive
-is 1.25.0. Releases are cut by release-please from conventional
-commits, and each tag publishes the API reference to the repository's GitHub
-Pages site (`.github/workflows/docs.yml`).
+a cgo-free build for every other case; `persistence/file` builds everywhere
+but js, and `persistence/indexeddb` only for js/wasm. A node starts the
+discovery layers its platform has, from reach's `discovery` package, and
+polls them with peer exchange: natively, mDNS (signed announcements under
+the service `_minerva._tcp.local.` on the IPv4 multicast group, a peer's
+address taken from where its answer came) and lookups of the bootstrap
+domain's `_mesh._tcp` SRV records; in the browser, where there is no multicast and no
+resolver, `EnableMDNS` is reported and skipped and the bootstrap domain's SRV
+records are looked up over DNS over HTTPS. A discovered peer is recorded under
+its node ID, so a DNS SRV record, which names only a host, is not recorded.
+The module's `go` directive is 1.25.0. Releases are cut by release-please
+from conventional commits, and each tag publishes the API reference to the
+repository's GitHub Pages site (`.github/workflows/docs.yml`).
 
 ## Licence
 

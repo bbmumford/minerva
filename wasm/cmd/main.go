@@ -17,7 +17,6 @@ import (
 
 	// Import all minerva packages to ensure they compile to WASM.
 	_ "github.com/bbmumford/minerva/crdt"
-	_ "github.com/bbmumford/minerva/discovery"
 	_ "github.com/bbmumford/minerva/identity"
 	_ "github.com/bbmumford/minerva/persistence"
 	_ "github.com/bbmumford/minerva/persistence/indexeddb"
