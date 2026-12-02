@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/bbmumford/minerva/compare/v0.1.0...v0.2.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* the package github.com/bbmumford/minerva/discovery no longer exists. A native node's mDNS announcements are reach's signed TXT records (node_id, sig, addr) under _minerva._tcp.local., and a peer's address is the sender of its answer, so a node of an earlier version neither sees nor is seen by this one on the LAN. A browser node looks up the bootstrap domain's _mesh._tcp SRV records, as a native node does, and like a native node records no DNS SRV result, since one names no node ID.
+
+### Features
+
+* a node finds its peers through reach's discovery layers, and minerva's own discovery package is removed ([a1f775e](https://github.com/bbmumford/minerva/commit/a1f775ecc1ed86b7de215ad95cd286732a87dead))
+
 ## [0.1.0](https://github.com/bbmumford/minerva/compare/v0.0.1...v0.1.0) (2026-11-28)
 
 
