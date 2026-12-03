@@ -25,13 +25,15 @@ const (
 	// to prevent memory blowup from hostile peers or gap storms.
 	maxSkippedKeys = 100
 
-	// kdfInfoRootChain / kdfInfoChainKey are HKDF "info" tags separating
-	// the root-ratchet KDF from the per-message symmetric ratchet.
-	// The "mercury/ratchet/*" byte strings are preserved verbatim so this
-	// package remains wire-compatible with Mercury during Session A -> C.
-	kdfInfoRootChain = "mercury/ratchet/root"
-	kdfInfoChainKey  = "mercury/ratchet/chain"
-	kdfInfoMsgKey    = "mercury/ratchet/msg"
+	// kdfInfoRootChain / kdfInfoChainKey / kdfInfoMsgKey are HKDF "info"
+	// tags separating the root-ratchet KDF from the per-message symmetric
+	// ratchet and from each message key.
+	kdfInfoRootChain = "minerva/ratchet/root"
+	kdfInfoChainKey  = "minerva/ratchet/chain"
+	kdfInfoMsgKey    = "minerva/ratchet/msg"
+
+	// ratchetSeedLabel prefixes the shared seed hashed into the first root key.
+	ratchetSeedLabel = "minerva/ratchet/seed"
 )
 
 // Sentinel errors exposed to callers.
@@ -160,7 +162,7 @@ func NewRatchetSessionInitiator(seed []byte, remoteIdentityPub ed25519.PublicKey
 	s.remotePubSet = true
 
 	// Seed root key from the shared secret.
-	rk := sha256.Sum256(append([]byte("mercury/ratchet/seed"), seed...))
+	rk := sha256.Sum256(append([]byte(ratchetSeedLabel), seed...))
 	s.rootKey = rk
 
 	// Generate our first ratchet keypair.
@@ -190,7 +192,7 @@ func NewRatchetSessionResponder(seed []byte, ownIdentityPriv ed25519.PrivateKey)
 	s := &RatchetSession{
 		skipped: make(map[skippedKey][32]byte),
 	}
-	rk := sha256.Sum256(append([]byte("mercury/ratchet/seed"), seed...))
+	rk := sha256.Sum256(append([]byte(ratchetSeedLabel), seed...))
 	s.rootKey = rk
 
 	// Seed selfPriv/selfPub from our identity key so the initiator's

@@ -8,11 +8,9 @@
  * E2E-encrypted Message body alongside the CID so only the intended
  * recipients can decrypt.
  *
- * The BlobStore interface declared here is the Session-B-harmonised
- * shape: ctx on every method plus Delete + Size. It matches
- * ledger.ContextBlobStore exactly so a value satisfying either can be
- * passed in interchangeably; the legacy ledger.BlobStore (no ctx) can be
- * adapted via ledger.NewBlobStoreAdapter.
+ * The BlobStore interface declared here takes a ctx on every method and
+ * adds Delete + Size. It matches ledger.ContextBlobStore exactly so a value
+ * satisfying either can be passed in interchangeably.
  */
 package messaging
 
@@ -32,8 +30,7 @@ import (
 
 // BlobStore is the interface Minerva needs from a content-addressed blob
 // backend. Identical to ledger.ContextBlobStore so any implementation
-// satisfies both packages without re-wiring. Legacy (no-ctx)
-// ledger.BlobStore callers can be adapted via ledger.NewBlobStoreAdapter.
+// satisfies both packages without re-wiring.
 type BlobStore interface {
 	Put(ctx context.Context, data []byte) (cid string, err error)
 	Get(ctx context.Context, cid string) ([]byte, error)

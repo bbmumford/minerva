@@ -7,10 +7,6 @@
  * are package-internal (lowercase) on purpose; Minerva exposes the
  * ratchet API at a higher level and callers should not depend on the
  * raw X25519 byte-mangling.
- *
- * The implementation mirrors mercury/messaging/encrypt.go so the two
- * packages stay wire-compatible during the Session A -> C migration; the
- * Mercury copy will be removed in Session C once its callers migrate.
  */
 package messaging
 

@@ -23,7 +23,7 @@
  * There is no separate DirectChannel type. When both participants of a
  * 2-member Conversation advertise CapabilityV1Ratchet, Send routes
  * encryption through the per-peer double-ratchet session; otherwise the
- * legacy sender-key path is used. 3+ member Conversations always use the
+ * sender-key path is used. 3+ member Conversations always use the
  * sender-key path because the double-ratchet does not generalise
  * cleanly to multi-party.
  */
