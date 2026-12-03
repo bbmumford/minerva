@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](https://github.com/bbmumford/minerva/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* the double ratchet's KDF labels name minerva
+
+### Code Refactoring
+
+* the double ratchet's KDF labels name minerva ([8c17c5d](https://github.com/bbmumford/minerva/commit/8c17c5d6adf6b8d8d1b270059ddb88313a2c97e5))
+
 ## [0.2.0](https://github.com/bbmumford/minerva/compare/v0.1.0...v0.2.0) (2026-12-02)
 
 
