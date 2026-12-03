@@ -73,11 +73,11 @@ type envelopeSenderKey struct {
 
 // ciphertextVersion is the leading byte prepended to every encrypted body
 // so the decrypt path can choose between sender-key and double-ratchet.
-// Version 0 = sender-key (legacy, channel-wide symmetric key). Version 1
-// = double ratchet (per-peer, per-direction forward-secret chain). The
-// version byte is outside the AEAD so it is not covered by authentication;
-// on mismatch the decrypt path falls back cleanly to the sender-key
-// branch rather than erroring.
+// Version 0 = sender-key (channel-wide symmetric key). Version 1 = double
+// ratchet (per-peer, per-direction forward-secret chain). The version byte
+// is outside the AEAD so it is not covered by authentication; a byte naming
+// neither is refused, and a byte naming the wrong one fails that branch's
+// authentication.
 const (
 	ciphertextVersionSenderKey byte = 0x00
 	ciphertextVersionRatchet   byte = 0x01
@@ -142,7 +142,7 @@ type Conversation struct {
 	// ratchetBridge provides per-peer double-ratchet sessions and
 	// capability flags. Set by Messenger when a Conversation is opened
 	// through that API; left nil for direct NewConversation callers who
-	// operate on the legacy sender-key path only.
+	// operate on the sender-key path only.
 	ratchetBridge ratchetBridge
 }
 
@@ -404,7 +404,7 @@ func (c *Conversation) redistributeSenderKey() error {
 // Send encrypts body, signs the resulting message, and publishes it. For
 // 2-member conversations where both peers have advertised v1-ratchet, the
 // body is ciphertext from the double-ratchet session; otherwise it is
-// ciphertext from the legacy sender-key ratchet. The returned Message
+// ciphertext from the sender-key ratchet. The returned Message
 // reflects what peers will see (Body is ciphertext).
 func (c *Conversation) Send(ctx context.Context, body []byte) (*Message, error) {
 	return c.sendKind(ctx, body, KindText, "", "")
@@ -624,8 +624,8 @@ func (c *Conversation) Subscribe(cb func(Message)) func() {
 
 // DecryptBody opens the ciphertext of a message whose author key we
 // hold. Dispatches on the leading version byte: 0x01 = double ratchet,
-// 0x00 (or missing, for wire-backward-compat) = sender-key. Returns the
-// plaintext, or an error if we lack the key / the ciphertext is invalid.
+// 0x00 = sender-key; any other byte is refused as an unknown version. Returns
+// the plaintext, or an error if we lack the key / the ciphertext is invalid.
 func (c *Conversation) DecryptBody(msg *Message) ([]byte, error) {
 	if msg.Deleted {
 		return nil, nil
@@ -658,10 +658,7 @@ func (c *Conversation) DecryptBody(msg *Message) ([]byte, error) {
 	case ciphertextVersionSenderKey:
 		return c.ratchet.OpenBody(msg.Author, body[1:])
 	default:
-		// Back-compat: any byte that is not a known version is treated as
-		// raw sender-key ciphertext. This matters for messages created
-		// before the version-byte was introduced.
-		return c.ratchet.OpenBody(msg.Author, body)
+		return nil, fmt.Errorf("messaging: unknown ciphertext version %#x", body[0])
 	}
 }
 
