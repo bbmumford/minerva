@@ -3,11 +3,11 @@
  * Licensed under the MIT License; see LICENSE.
  *
  * Conversation — many-to-many encrypted chat built on ORSet (membership)
- * plus a message log keyed by MessageID. Encryption uses the sender-keys
- * scheme defined in senderkeys.go by default; when every participant of a
- * 2-member Conversation has advertised the v1-ratchet capability, Send
- * routes through the double-ratchet session from ratchet.go instead
- * (providing forward secrecy + post-compromise security).
+ * plus a message log keyed by MessageID. A Conversation with 3+ members
+ * encrypts with the sender-keys scheme defined in senderkeys.go; a
+ * 2-member Conversation always encrypts through the double-ratchet session
+ * with the other member (ratchet.go), providing forward secrecy and
+ * post-compromise security.
  *
  * A Conversation with exactly 2 members IS the direct-chat primitive —
  * there is no separate DirectChannel type. 3+ member Conversations always
@@ -17,12 +17,13 @@
  * A Conversation is the bulkhead between the pure-CRDT bookkeeping and
  * the production wire path. Every mutation (add member, send, edit,
  * delete) produces a wire Envelope that is Publish()ed via the transport;
- * peers apply the envelope locally which updates the same CRDTs.
+ * peers apply the envelope locally which updates the same CRDTs. This
+ * file holds the type, its wire path and History; sending, reading,
+ * membership and the errors live in the conversation_*.go files.
  */
 package messaging
 
 import (
-	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -139,37 +140,35 @@ type Conversation struct {
 	unsubTrans func()
 	closed     bool
 
-	// ratchetBridge provides per-peer double-ratchet sessions and
-	// capability flags. Set by Messenger when a Conversation is opened
-	// through that API; left nil for direct NewConversation callers who
-	// operate on the sender-key path only.
+	// ratchetBridge is the Messenger's double-ratchet sessions, through
+	// which a two-member conversation encrypts and opens every body.
 	ratchetBridge ratchetBridge
+
+	// plain keeps the plaintext of this member's own sent messages and of
+	// the ratchet messages it opened, by message ID, only while the message
+	// is in History: a ratchet message key serves once, and readers such
+	// as a UI re-read the whole History. ownPending holds a sent message's
+	// plaintext until the message is applied to the log.
+	plain      map[MessageID][]byte
+	ownPending map[MessageID][]byte
 }
 
-// ratchetBridge is the narrow hook the Conversation uses to route through
-// the per-peer double ratchet without importing the full Messenger type.
-// Implemented by *Messenger.
+// ratchetBridge is the narrow hook the Conversation uses to reach the
+// double-ratchet session with the other member of a two-member
+// conversation without importing the full Messenger type. Implemented by
+// *Messenger.
 type ratchetBridge interface {
-	// shouldUseRatchet reports whether every remote participant of the
-	// conversation has advertised v1-ratchet AND the session pair has
-	// been bootstrapped. Callers only use ratchet when this returns true
-	// to avoid half-ratcheted conversations.
-	shouldUseRatchet(remoteMembers []PeerID) bool
-	// ratchetSessionFor returns the session for a given remote peer, or
-	// nil if one has not been bootstrapped yet.
-	ratchetSessionFor(peer PeerID) *RatchetSession
-	// observeRatchetMessage is invoked whenever we decode a ciphertext
-	// that carries the ratchet version byte, so the capability registry
-	// can note that the peer clearly supports v1-ratchet.
-	observeRatchetMessage(peer PeerID)
+	// sealTo encrypts plain on the session with peer, made on first use.
+	sealTo(peer PeerID, plain []byte) ([]byte, error)
+	// openFrom opens a ratchet body from peer through its session, or as a
+	// fresh session start that replaces it.
+	openFrom(peer PeerID, body []byte) ([]byte, error)
 }
 
-// NewConversation creates a new Conversation bound to the given identity
-// and transport. The caller is responsible for calling AddMember for every
-// initial participant (including themselves) and publishing the initial
-// sender-key envelopes — convenience shortcuts are provided by
-// Messenger.OpenConversation in sdk.go.
-func NewConversation(id ChannelID, ident Identity, exch *ExchangeIdentity, trans Transport) (*Conversation, error) {
+// newConversation creates a Conversation bound to the given identity,
+// transport and double-ratchet sessions. Messenger.OpenConversation, its
+// one caller, adds the members.
+func newConversation(id ChannelID, ident Identity, exch *ExchangeIdentity, trans Transport, bridge ratchetBridge) (*Conversation, error) {
 	if ident == nil {
 		return nil, ErrNoIdentity
 	}
@@ -179,6 +178,9 @@ func NewConversation(id ChannelID, ident Identity, exch *ExchangeIdentity, trans
 	if exch == nil {
 		return nil, errors.New("messaging: nil exchange identity")
 	}
+	if bridge == nil {
+		return nil, errors.New("messaging: nil ratchet sessions")
+	}
 	hlc := crdt.NewHLC(string(ident.PeerID()))
 	ratchet, err := NewSenderKeyRatchet()
 	if err != nil {
@@ -186,19 +188,22 @@ func NewConversation(id ChannelID, ident Identity, exch *ExchangeIdentity, trans
 	}
 
 	c := &Conversation{
-		id:           id,
-		identity:     ident,
-		exchange:     exch,
-		trans:        trans,
-		topic:        "mnrv.conv." + string(id),
-		hlc:          hlc,
-		members:      crdt.NewORSet("members", string(ident.PeerID()), hlc),
-		log:          make(map[MessageID]*Message),
-		tombstones:   make(map[MessageID]bool),
-		edits:        make(map[MessageID][]MessageID),
-		ratchet:      ratchet,
-		peerExchange: make(map[PeerID][32]byte),
-		subs:         make(map[int]func(Message)),
+		id:            id,
+		identity:      ident,
+		exchange:      exch,
+		trans:         trans,
+		topic:         "mnrv.conv." + string(id),
+		hlc:           hlc,
+		members:       crdt.NewORSet("members", string(ident.PeerID()), hlc),
+		log:           make(map[MessageID]*Message),
+		tombstones:    make(map[MessageID]bool),
+		edits:         make(map[MessageID][]MessageID),
+		ratchet:       ratchet,
+		peerExchange:  make(map[PeerID][32]byte),
+		subs:          make(map[int]func(Message)),
+		ratchetBridge: bridge,
+		plain:         make(map[MessageID][]byte),
+		ownPending:    make(map[MessageID][]byte),
 	}
 
 	// Self is always an installed sender key so that SealBody/OpenBody
@@ -216,14 +221,6 @@ func (c *Conversation) ID() ChannelID { return c.id }
 // Topic returns the transport topic used by this conversation.
 func (c *Conversation) Topic() string { return c.topic }
 
-// installRatchetBridge wires the per-peer double-ratchet hook. Package-
-// internal so only the Messenger (same package) can bridge the two.
-func (c *Conversation) installRatchetBridge(b ratchetBridge) {
-	c.mu.Lock()
-	c.ratchetBridge = b
-	c.mu.Unlock()
-}
-
 // Close detaches the transport subscription and rejects further
 // operations. Close is idempotent.
 func (c *Conversation) Close() error {
@@ -239,325 +236,6 @@ func (c *Conversation) Close() error {
 		unsub()
 	}
 	return nil
-}
-
-// --- Membership ----------------------------------------------------------
-
-// AddMember inserts peer into the ORSet and publishes a sealed sender-key
-// envelope addressed to peer so they can decrypt future messages. The
-// caller must have previously learned peer's curve25519 exchange public
-// key via RegisterExchangeKey (normally the SDK does that as soon as a
-// peer joins the Messenger).
-func (c *Conversation) AddMember(ctx context.Context, peer PeerID) error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return ErrChannelClosed
-	}
-	recipPub, ok := c.peerExchange[peer]
-	ownKey := c.ratchet.OwnKey()
-	c.members.Add(string(peer))
-	c.mu.Unlock()
-
-	env := envelope{
-		Kind: envMemberAdd,
-		MemberAdd: &memberOp{
-			Peer:   peer,
-			Author: c.identity.PeerID(),
-			At:     c.hlc.Now(),
-		},
-	}
-	if err := c.publish(env); err != nil {
-		return err
-	}
-
-	// Distribute our sender key to the newly-added member. If we don't yet
-	// know their exchange key, skip — the recipient will request it
-	// (see onWire / envSenderKey below) when they first see a message
-	// they can't decrypt. This keeps the add atomic rather than tying it
-	// to a blocking out-of-band lookup.
-	if ok {
-		if err := c.distributeSenderKeyTo(peer, recipPub, ownKey); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// RemoveMember soft-removes peer from the conversation (ORSet tombstone)
-// and rotates the local sender key so future messages are forward-secret
-// against the departed member. The rotated key is distributed to
-// remaining members.
-func (c *Conversation) RemoveMember(ctx context.Context, peer PeerID) error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return ErrChannelClosed
-	}
-	c.members.Remove(string(peer))
-	c.ratchet.Forget(peer)
-	delete(c.peerExchange, peer)
-	c.mu.Unlock()
-
-	env := envelope{
-		Kind: envMemberRemove,
-		MemberRem: &memberOp{
-			Peer:   peer,
-			Author: c.identity.PeerID(),
-			At:     c.hlc.Now(),
-		},
-	}
-	if err := c.publish(env); err != nil {
-		return err
-	}
-
-	// Rotate and re-distribute. Errors in distribution are returned to
-	// the caller — leaving a stale key would compromise the whole point
-	// of rotation.
-	if err := c.ratchet.Rotate(); err != nil {
-		return err
-	}
-	c.ratchet.Install(c.identity.PeerID(), c.ratchet.OwnKey())
-	return c.redistributeSenderKey()
-}
-
-// Members returns the current live member PeerIDs (sorted).
-func (c *Conversation) Members() []PeerID {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	vals := c.members.Elements()
-	out := make([]PeerID, 0, len(vals))
-	for _, v := range vals {
-		out = append(out, PeerID(v))
-	}
-	return out
-}
-
-// IsMember reports whether peer is currently in the ORSet.
-func (c *Conversation) IsMember(peer PeerID) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.members.Contains(string(peer))
-}
-
-// RegisterExchangeKey associates peer's curve25519 public key with their
-// PeerID so subsequent AddMember / re-distribute calls can seal sender-key
-// envelopes to them. Typically called by the SDK on peer discovery.
-func (c *Conversation) RegisterExchangeKey(peer PeerID, pub [32]byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.peerExchange[peer] = pub
-}
-
-// distributeSenderKeyTo seals the current own-sender-key and publishes a
-// SenderKey envelope to a single recipient. Called under no lock.
-func (c *Conversation) distributeSenderKeyTo(recipient PeerID, recipPub [32]byte, key [senderKeyLen]byte) error {
-	nonce, sealed, err := c.exchange.SealFor(recipPub, key)
-	if err != nil {
-		return err
-	}
-	return c.publish(envelope{
-		Kind: envSenderKey,
-		SenderKey: &envelopeSenderKey{
-			Author:    c.identity.PeerID(),
-			AuthorPub: c.exchange.Pub,
-			Recipient: recipient,
-			Nonce:     nonce,
-			Sealed:    sealed,
-		},
-	})
-}
-
-// redistributeSenderKey seals the current own-sender-key for every live
-// member (except self) whose exchange key is known.
-func (c *Conversation) redistributeSenderKey() error {
-	c.mu.RLock()
-	var recipients []struct {
-		id  PeerID
-		pub [32]byte
-	}
-	for _, m := range c.members.Elements() {
-		pid := PeerID(m)
-		if pid == c.identity.PeerID() {
-			continue
-		}
-		if pub, ok := c.peerExchange[pid]; ok {
-			recipients = append(recipients, struct {
-				id  PeerID
-				pub [32]byte
-			}{pid, pub})
-		}
-	}
-	own := c.ratchet.OwnKey()
-	c.mu.RUnlock()
-
-	for _, r := range recipients {
-		if err := c.distributeSenderKeyTo(r.id, r.pub, own); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// --- Send / Edit / Delete -----------------------------------------------
-
-// Send encrypts body, signs the resulting message, and publishes it. For
-// 2-member conversations where both peers have advertised v1-ratchet, the
-// body is ciphertext from the double-ratchet session; otherwise it is
-// ciphertext from the sender-key ratchet. The returned Message
-// reflects what peers will see (Body is ciphertext).
-func (c *Conversation) Send(ctx context.Context, body []byte) (*Message, error) {
-	return c.sendKind(ctx, body, KindText, "", "")
-}
-
-// SendKind is like Send but lets the caller pick the MessageKind and
-// optional ReplyTo / EditOf references. Used by Edit and by higher-level
-// feature code (attachments, announcements, etc.).
-func (c *Conversation) SendKind(ctx context.Context, body []byte, kind MessageKind, replyTo, editOf MessageID) (*Message, error) {
-	return c.sendKind(ctx, body, kind, replyTo, editOf)
-}
-
-func (c *Conversation) sendKind(ctx context.Context, body []byte, kind MessageKind, replyTo, editOf MessageID) (*Message, error) {
-	c.mu.RLock()
-	closed := c.closed
-	bridge := c.ratchetBridge
-	c.mu.RUnlock()
-	if closed {
-		return nil, ErrChannelClosed
-	}
-
-	// Only members may send; authors are always their own members once
-	// the initial AddMember has run.
-	if !c.IsMember(c.identity.PeerID()) {
-		return nil, ErrNotMember
-	}
-
-	ct, err := c.encryptBody(bridge, body)
-	if err != nil {
-		return nil, err
-	}
-
-	msg := &Message{
-		ID:        NewMessageID(),
-		ChannelID: c.id,
-		Author:    c.identity.PeerID(),
-		SentAt:    time.Now().UTC(),
-		Body:      ct,
-		Kind:      kind,
-		ReplyTo:   replyTo,
-		EditOf:    editOf,
-	}
-	msg.Signature = c.identity.Sign(msg.signingBytes())
-
-	if err := c.publish(envelope{Kind: envMessage, Message: msg}); err != nil {
-		return nil, err
-	}
-	// Mirror the MessagingSentCount metric Mercury publishes on its own
-	// send path. The hook is registered by higher-level SDKs (Mercury in
-	// Session C) so Minerva stays free of the plutus/observability
-	// dependency. Invoked unconditionally — the hook is idempotent and
-	// nil-safe.
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	invokeMessageSentHook(ctx)
-	// Apply locally too — publishers process their own envelopes via
-	// onWire (LocalBus fans out to every subscriber including the sender;
-	// WhisperTransport also notifies local subscribers). No double-apply
-	// because applyMessage is idempotent on ID.
-	return msg, nil
-}
-
-// encryptBody routes through either the double ratchet (2-member conv,
-// both peers advertise v1-ratchet and a session exists) or the sender-key
-// ratchet (everything else). The returned bytes carry a leading version
-// byte so DecryptBody can dispatch without needing side-band metadata.
-func (c *Conversation) encryptBody(bridge ratchetBridge, plain []byte) ([]byte, error) {
-	remotes := c.remoteMembers()
-	if bridge != nil && len(remotes) == 1 && bridge.shouldUseRatchet(remotes) {
-		sess := bridge.ratchetSessionFor(remotes[0])
-		if sess != nil {
-			ct, err := EncryptRatchet(plain, sess)
-			if err != nil {
-				return nil, err
-			}
-			out := make([]byte, 0, len(ct)+1)
-			out = append(out, ciphertextVersionRatchet)
-			out = append(out, ct...)
-			return out, nil
-		}
-	}
-
-	// Fall back to the sender-key path.
-	raw, err := c.ratchet.SealBody(plain)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, len(raw)+1)
-	out = append(out, ciphertextVersionSenderKey)
-	out = append(out, raw...)
-	return out, nil
-}
-
-// remoteMembers returns every live member except the local identity.
-// Sorted so the output is deterministic (callers such as shouldUseRatchet
-// may compare against their own capability map).
-func (c *Conversation) remoteMembers() []PeerID {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]PeerID, 0)
-	for _, m := range c.members.Elements() {
-		pid := PeerID(m)
-		if pid == c.identity.PeerID() {
-			continue
-		}
-		out = append(out, pid)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
-}
-
-// Edit creates a new Message with EditOf=msgID and the same ChannelID.
-// Consumers resolve "latest" by walking EditOf and picking the most
-// recent by SentAt.
-func (c *Conversation) Edit(ctx context.Context, msgID MessageID, newBody []byte) (*Message, error) {
-	c.mu.RLock()
-	orig, ok := c.log[msgID]
-	c.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("messaging: edit target %s not found", msgID)
-	}
-	if orig.Author != c.identity.PeerID() {
-		return nil, fmt.Errorf("messaging: cannot edit another author's message")
-	}
-	return c.SendKind(ctx, newBody, orig.Kind, orig.ReplyTo, msgID)
-}
-
-// Delete tombstones msgID. The tombstone is itself a signed Message of
-// KindText with Deleted=true so peers can verify the author actually
-// requested the deletion.
-func (c *Conversation) Delete(ctx context.Context, msgID MessageID) error {
-	c.mu.RLock()
-	orig, ok := c.log[msgID]
-	c.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("messaging: delete target %s not found", msgID)
-	}
-	if orig.Author != c.identity.PeerID() {
-		return fmt.Errorf("messaging: cannot delete another author's message")
-	}
-
-	tomb := &Message{
-		ID:        NewMessageID(),
-		ChannelID: c.id,
-		Author:    c.identity.PeerID(),
-		SentAt:    time.Now().UTC(),
-		Kind:      KindText,
-		EditOf:    msgID,
-		Deleted:   true,
-	}
-	tomb.Signature = c.identity.Sign(tomb.signingBytes())
-	return c.publish(envelope{Kind: envMessage, Message: tomb})
 }
 
 // --- History / Subscribe ------------------------------------------------
@@ -619,46 +297,6 @@ func (c *Conversation) Subscribe(cb func(Message)) func() {
 		c.subMu.Lock()
 		delete(c.subs, id)
 		c.subMu.Unlock()
-	}
-}
-
-// DecryptBody opens the ciphertext of a message whose author key we
-// hold. Dispatches on the leading version byte: 0x01 = double ratchet,
-// 0x00 = sender-key; any other byte is refused as an unknown version. Returns
-// the plaintext, or an error if we lack the key / the ciphertext is invalid.
-func (c *Conversation) DecryptBody(msg *Message) ([]byte, error) {
-	if msg.Deleted {
-		return nil, nil
-	}
-	body := msg.Body
-	if len(body) == 0 {
-		return nil, nil
-	}
-
-	c.mu.RLock()
-	bridge := c.ratchetBridge
-	c.mu.RUnlock()
-
-	// Version byte dispatch.
-	switch body[0] {
-	case ciphertextVersionRatchet:
-		if bridge == nil {
-			return nil, fmt.Errorf("messaging: ratchet ciphertext but no bridge installed")
-		}
-		sess := bridge.ratchetSessionFor(msg.Author)
-		if sess == nil {
-			return nil, ErrRatchetSessionMissing
-		}
-		pt, err := DecryptRatchet(body[1:], sess)
-		if err != nil {
-			return nil, err
-		}
-		bridge.observeRatchetMessage(msg.Author)
-		return pt, nil
-	case ciphertextVersionSenderKey:
-		return c.ratchet.OpenBody(msg.Author, body[1:])
-	default:
-		return nil, fmt.Errorf("messaging: unknown ciphertext version %#x", body[0])
 	}
 }
 
@@ -745,6 +383,13 @@ func (c *Conversation) applyMessage(msg *Message) {
 	}
 	if msg.EditOf != "" && !msg.Deleted {
 		c.edits[msg.EditOf] = append(c.edits[msg.EditOf], msg.ID)
+	}
+	if p, ok := c.ownPending[msg.ID]; ok {
+		delete(c.ownPending, msg.ID)
+		c.keepLocked(msg.ID, p)
+	}
+	if msg.EditOf != "" {
+		c.pruneKeptLocked(msg.EditOf)
 	}
 	c.mu.Unlock()
 

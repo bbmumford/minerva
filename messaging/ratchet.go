@@ -6,96 +6,107 @@ package messaging
 
 import (
 	"crypto/ed25519"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sync"
-
-	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 )
 
 const (
-	// maxSkippedKeys caps skipped message keys cached per receiving chain
+	// maxSkippedKeys caps skipped message keys cached per session
 	// to prevent memory blowup from hostile peers or gap storms.
 	maxSkippedKeys = 100
 
-	// kdfInfoRootChain / kdfInfoChainKey / kdfInfoMsgKey are HKDF "info"
-	// tags separating the root-ratchet KDF from the per-message symmetric
-	// ratchet and from each message key.
+	// kdfInfoRootChain / kdfInfoMsgKey are HKDF "info" tags separating the
+	// root-ratchet KDF from each message key.
 	kdfInfoRootChain = "minerva/ratchet/root"
-	kdfInfoChainKey  = "minerva/ratchet/chain"
 	kdfInfoMsgKey    = "minerva/ratchet/msg"
 
-	// ratchetSeedLabel prefixes the shared seed hashed into the first root key.
+	// kdfInfoFirstTurn labels the first-turn chain of the member whose PeerID
+	// is the higher: its fresh first-turn key against the other member's
+	// identity key, salted by the first root key.
+	kdfInfoFirstTurn = "minerva/ratchet/first-turn"
+
+	// ratchetSeedLabel prefixes the identity agreement hashed into the first
+	// root key.
 	ratchetSeedLabel = "minerva/ratchet/seed"
 )
 
 // Sentinel errors exposed to callers.
 var (
+	// ErrRatchetSessionMissing: no session can be made with the other member
+	// (its PeerID is not an Ed25519 key, or it names the member itself).
 	ErrRatchetSessionMissing = errors.New("messaging: no ratchet session for peer")
-	ErrRatchetDecryptFailed  = errors.New("messaging: ratchet decrypt failed")
-	ErrRatchetDowngrade      = errors.New("messaging: peer does not support ratchet (Version 0 fallback)")
+	// ErrRatchetDecryptFailed: a ratchet body opened neither under the
+	// session nor as the first message of a fresh session start.
+	ErrRatchetDecryptFailed = errors.New("messaging: ratchet decrypt failed")
+	// ErrRatchetStartReplayed: a session-start body whose ratchet public key
+	// this process has already accepted from that member.
+	ErrRatchetStartReplayed = errors.New("messaging: ratchet session start already accepted")
 )
 
-// RatchetSession is per-peer state for the double ratchet protocol.
+// ratchetState is one member's double-ratchet state with one other member.
 //
-// State machine (high level):
+// Both members make it alone from their identity keys. The member whose
+// PeerID is the lower (L) starts the DH chain: a fresh ratchet key E_L
+// against the other member's identity key under the first root key RK0.
+// The other member (H) starts with its identity key as its DH ratchet key,
+// so its first receive step answers E_L, and sends its first turn on a side
+// chain from a fresh key E_H0 against L's identity key; that side chain
+// never moves the root. L reads the first first-turn key that opens through
+// its first-turn slot, open until L takes its first DH receive step.
 //
-//  1. Root key RK is seeded from the initial DH shared secret (identity key
-//     ECDH) when the session is first established.
-//  2. Each "turn" of the conversation triggers a DH ratchet: the sending
-//     party rotates its X25519 keypair, performs DH with the latest peer
-//     public key, and feeds the result into HKDF(RK) to derive a new RK
-//     and a new sending chain key CKs.
-//  3. Each message within a turn advances the symmetric ratchet: the
-//     sending chain key is stepped via HMAC-SHA256 to produce the next
-//     message key and the next chain key.
-//
-// The ratchet provides forward secrecy: deriving a single message key does
-// not reveal prior message keys, because chain advance is one-way
-// (HMAC-SHA256 is a PRF).
-type RatchetSession struct {
-	mu sync.Mutex
-
-	// selfPriv / selfPub is our current X25519 ratchet keypair. It is
-	// rotated every time we start a new sending turn (i.e. we send a
-	// message after receiving one from the peer).
+// It is a plain value so a body is read on a copy (clone) and the copy is
+// kept only when the body opens: a body that opens no way leaves the state
+// as it was.
+type ratchetState struct {
+	// selfPriv / selfPub is the current DH ratchet key pair, rotated at each
+	// DH receive step.
 	selfPriv [32]byte
 	selfPub  [32]byte
 
-	// remotePub is the peer's most recent X25519 ratchet public key.
+	// remotePub is the other member's current DH ratchet public key; unset
+	// for H until its first receive step.
 	remotePub    [32]byte
 	remotePubSet bool
 
-	// rootKey is the current root-chain key.
 	rootKey [32]byte
 
-	// sendChain / recvChain are the sending and receiving symmetric
-	// ratchet chain keys derived from the root chain.
 	sendChain    [32]byte
 	sendChainSet bool
 	recvChain    [32]byte
 	recvChainSet bool
 
-	// sendN / recvN are message counters within the current turn.
-	sendN uint32
-	recvN uint32
-
-	// prevSendN records how many messages we sent in the previous
-	// sending chain. Transmitted in each message header so that the
-	// receiver can compute how many skipped keys to cache when it sees
-	// a new remote ratchet public key.
+	// sendN / recvN count messages within the current chains; prevSendN
+	// is the length of the previous sending chain, carried in each header
+	// so the receiver can keep the keys it skipped.
+	sendN     uint32
+	recvN     uint32
 	prevSendN uint32
 
-	// skipped caches decryption keys for messages that arrived out of
-	// order. Key is "remoteRatchetPub:msgIndex" -> message key. Bounded
-	// to maxSkippedKeys.
+	// firstTurnSend marks H's sending chain as its first-turn chain, whose
+	// headers carry firstTurnPub (E_H0) in place of selfPub.
+	firstTurnSend bool
+	firstTurnPub  [32]byte
+
+	// L's first-turn slot: idPriv (L's identity scalar) and rk0 derive the
+	// first-turn chain of the first E_H0 that opens; firstPub, firstChain
+	// and firstN then read H's later first-turn messages.
+	slotOpen      bool
+	idPriv        [32]byte
+	rk0           [32]byte
+	firstPub      [32]byte
+	firstSet      bool
+	firstChain    [32]byte
+	firstChainSet bool
+	firstN        uint32
+
+	// skipped caches message keys of messages that arrived out of order,
+	// keyed by the sending ratchet public key and message counter, bounded
+	// to maxSkippedKeys (oldest evicted first).
 	skipped     map[skippedKey][32]byte
 	skippedFIFO []skippedKey
 }
@@ -110,7 +121,8 @@ type skippedKey struct {
 // ratchetHeader is prepended to every ciphertext so the receiver can
 // identify which ratchet key to use and whether a DH ratchet step is due.
 type ratchetHeader struct {
-	// Pub is the sender's current ratchet X25519 public key.
+	// Pub is the sender's current ratchet X25519 public key (E_H0 on H's
+	// first turn).
 	Pub [32]byte
 	// PrevN is the number of messages the sender transmitted in the
 	// previous sending chain (used for skipped-key reconstruction).
@@ -140,432 +152,101 @@ func parseRatchetHeader(buf []byte) (*ratchetHeader, error) {
 	return h, nil
 }
 
-// NewRatchetSessionInitiator creates a new ratchet session for the party
-// that sends the first message. seed is the initial root-key seed derived
-// from the long-term identity key ECDH (typically via sharedSecret in
-// ecdh.go). remoteIdentityPub is the peer's Ed25519 identity public key,
-// converted internally to X25519 so we have a valid "remote public" before
-// our peer has rotated keys.
-func NewRatchetSessionInitiator(seed []byte, remoteIdentityPub ed25519.PublicKey) (*RatchetSession, error) {
-	if len(seed) == 0 {
-		return nil, fmt.Errorf("messaging: ratchet requires non-empty shared secret")
+// clone returns a copy of st whose skipped-key cache is its own.
+func (st *ratchetState) clone() ratchetState {
+	c := *st
+	c.skipped = make(map[skippedKey][32]byte, len(st.skipped))
+	for k, v := range st.skipped {
+		c.skipped[k] = v
 	}
-	remoteX, err := ed25519PublicToX25519(remoteIdentityPub)
-	if err != nil {
-		return nil, fmt.Errorf("messaging: ratchet init convert remote key: %w", err)
-	}
-
-	s := &RatchetSession{
-		skipped: make(map[skippedKey][32]byte),
-	}
-	copy(s.remotePub[:], remoteX[:])
-	s.remotePubSet = true
-
-	// Seed root key from the shared secret.
-	rk := sha256.Sum256(append([]byte(ratchetSeedLabel), seed...))
-	s.rootKey = rk
-
-	// Generate our first ratchet keypair.
-	if err := s.rotateSelfKeys(); err != nil {
-		return nil, err
-	}
-
-	// Perform the first DH ratchet step to derive our initial sendChain.
-	if err := s.dhRatchetSend(); err != nil {
-		return nil, err
-	}
-
-	return s, nil
+	c.skippedFIFO = append([]skippedKey(nil), st.skippedFIFO...)
+	return c
 }
 
-// NewRatchetSessionResponder creates a new ratchet session for the party
-// that receives the first message. seed must match the initiator's.
-// ownIdentityPriv is the responder's Ed25519 long-term private key — its
-// X25519 form becomes the responder's initial ratchet keypair so the
-// initiator's first send-DH (which used the responder's identity public
-// key as the peer pub) will yield a matching value when the responder
-// computes the receive-DH.
-func NewRatchetSessionResponder(seed []byte, ownIdentityPriv ed25519.PrivateKey) (*RatchetSession, error) {
-	if len(seed) == 0 {
-		return nil, fmt.Errorf("messaging: ratchet requires non-empty shared secret")
-	}
-	s := &RatchetSession{
-		skipped: make(map[skippedKey][32]byte),
-	}
-	rk := sha256.Sum256(append([]byte(ratchetSeedLabel), seed...))
-	s.rootKey = rk
-
-	// Seed selfPriv/selfPub from our identity key so the initiator's
-	// first DH (against our identity X25519 pub) matches what we'll
-	// compute in dhRatchetRecv.
-	xpriv, err := ed25519PrivateToX25519(ownIdentityPriv)
-	if err != nil {
-		return nil, fmt.Errorf("messaging: ratchet responder key: %w", err)
-	}
-	copy(s.selfPriv[:], xpriv[:])
-	pub, err := curve25519.X25519(s.selfPriv[:], curve25519.Basepoint)
-	if err != nil {
-		return nil, fmt.Errorf("messaging: ratchet responder pub: %w", err)
-	}
-	copy(s.selfPub[:], pub)
-	return s, nil
+// ratchetSession guards one member's state with one other member.
+type ratchetSession struct {
+	mu sync.Mutex
+	st ratchetState
 }
 
-// rotateSelfKeys generates a fresh X25519 ratchet keypair. Caller must
-// hold s.mu.
-func (s *RatchetSession) rotateSelfKeys() error {
-	if _, err := io.ReadFull(rand.Reader, s.selfPriv[:]); err != nil {
-		return fmt.Errorf("messaging: ratchet keygen: %w", err)
-	}
-	// Clamp per RFC 7748.
-	s.selfPriv[0] &= 248
-	s.selfPriv[31] &= 127
-	s.selfPriv[31] |= 64
+// ratchetRegistry makes and holds the Messenger's double-ratchet sessions,
+// one per other member of a two-member conversation, and the session-start
+// ratchet public keys this process has accepted from each member. Sessions
+// and the start record live in memory only.
+type ratchetRegistry struct {
+	own ed25519.PrivateKey
+	// rand supplies fresh ratchet keys: crypto/rand.Reader, or fixed bytes
+	// in the vector tests.
+	rand io.Reader
+	// logf records a session replaced by the other member's fresh start.
+	logf func(format string, args ...any)
 
-	pub, err := curve25519.X25519(s.selfPriv[:], curve25519.Basepoint)
-	if err != nil {
-		return fmt.Errorf("messaging: ratchet derive pub: %w", err)
-	}
-	copy(s.selfPub[:], pub)
-	return nil
+	mu       sync.Mutex
+	sessions map[PeerID]*ratchetSession
+	starts   map[PeerID]map[[32]byte]bool
 }
 
-// dhRatchetSend performs a DH step using our current selfPriv and the
-// peer's current remotePub, feeding the result into HKDF(rootKey) to
-// derive a new rootKey and sendChain. Caller must hold s.mu.
-func (s *RatchetSession) dhRatchetSend() error {
-	if !s.remotePubSet {
-		return fmt.Errorf("messaging: ratchet send DH: remote pub unset")
-	}
-	shared, err := curve25519.X25519(s.selfPriv[:], s.remotePub[:])
-	if err != nil {
-		return fmt.Errorf("messaging: ratchet send DH: %w", err)
-	}
-	newRoot, newChain, err := kdfRootStep(s.rootKey[:], shared)
-	if err != nil {
-		return err
-	}
-	s.rootKey = newRoot
-	s.sendChain = newChain
-	s.sendChainSet = true
-	s.prevSendN = s.sendN
-	s.sendN = 0
-	return nil
-}
-
-// dhRatchetRecv advances the receive chain in response to a new remote
-// ratchet public key. Caller must hold s.mu.
-func (s *RatchetSession) dhRatchetRecv(remotePub [32]byte) error {
-	shared, err := curve25519.X25519(s.selfPriv[:], remotePub[:])
-	if err != nil {
-		return fmt.Errorf("messaging: ratchet recv DH: %w", err)
-	}
-	newRoot, newChain, err := kdfRootStep(s.rootKey[:], shared)
-	if err != nil {
-		return err
-	}
-	s.rootKey = newRoot
-	s.recvChain = newChain
-	s.recvChainSet = true
-	s.recvN = 0
-	s.remotePub = remotePub
-	s.remotePubSet = true
-	return nil
-}
-
-// kdfRootStep derives a (newRootKey, chainKey) pair from the previous
-// rootKey and a DH output using HKDF-SHA256.
-func kdfRootStep(rootKey, dhOutput []byte) ([32]byte, [32]byte, error) {
-	var outRoot, outChain [32]byte
-	r := hkdf.New(sha256.New, dhOutput, rootKey, []byte(kdfInfoRootChain))
-	if _, err := io.ReadFull(r, outRoot[:]); err != nil {
-		return outRoot, outChain, fmt.Errorf("messaging: hkdf root: %w", err)
-	}
-	if _, err := io.ReadFull(r, outChain[:]); err != nil {
-		return outRoot, outChain, fmt.Errorf("messaging: hkdf chain: %w", err)
-	}
-	return outRoot, outChain, nil
-}
-
-// advanceChain advances a symmetric chain key one step and returns the
-// resulting (messageKey, nextChainKey). Uses HMAC-SHA256 as a PRF, which
-// is sufficient for forward secrecy: given the chain key at step N, an
-// attacker cannot recover the chain key at step N-1.
-func advanceChain(chainKey [32]byte) (msgKey, nextChain [32]byte) {
-	// msgKey = HMAC(chainKey, 0x01)
-	m := hmac.New(sha256.New, chainKey[:])
-	m.Write([]byte{0x01})
-	copy(msgKey[:], m.Sum(nil))
-	// nextChain = HMAC(chainKey, 0x02)
-	m = hmac.New(sha256.New, chainKey[:])
-	m.Write([]byte{0x02})
-	copy(nextChain[:], m.Sum(nil))
-	return
-}
-
-// deriveMsgKey expands a 32-byte symmetric-ratchet output into a
-// ChaCha20-Poly1305 key + 12-byte nonce pair using HKDF.
-func deriveMsgKey(msgRoot [32]byte) (key [32]byte, nonce [12]byte, err error) {
-	r := hkdf.New(sha256.New, msgRoot[:], nil, []byte(kdfInfoMsgKey))
-	if _, err = io.ReadFull(r, key[:]); err != nil {
-		return
-	}
-	if _, err = io.ReadFull(r, nonce[:]); err != nil {
-		return
-	}
-	return
-}
-
-// EncryptRatchet encrypts plaintext under the session's sending chain and
-// returns a self-contained ciphertext: ratchetHeader || AEAD ciphertext.
-// Callers frame this value however their transport requires; the envelope
-// is opaque to the rest of the messaging package.
-func EncryptRatchet(plaintext []byte, session *RatchetSession) ([]byte, error) {
-	if session == nil {
-		return nil, ErrRatchetSessionMissing
-	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	if !session.sendChainSet {
-		// Responder is being asked to send for the first time after
-		// having received. Rotate keys and do a DH send ratchet.
-		if err := session.rotateSelfKeys(); err != nil {
-			return nil, err
-		}
-		if err := session.dhRatchetSend(); err != nil {
-			return nil, err
-		}
-	}
-
-	msgRoot, next := advanceChain(session.sendChain)
-	session.sendChain = next
-
-	header := &ratchetHeader{
-		Pub:   session.selfPub,
-		PrevN: session.prevSendN,
-		N:     session.sendN,
-	}
-	session.sendN++
-
-	key, nonce, err := deriveMsgKey(msgRoot)
-	if err != nil {
-		return nil, fmt.Errorf("messaging: derive msg key: %w", err)
-	}
-	aead, err := chacha20poly1305.New(key[:])
-	if err != nil {
-		return nil, fmt.Errorf("messaging: chacha20poly1305: %w", err)
-	}
-	hdrBytes := header.marshal()
-	ct := aead.Seal(nil, nonce[:], plaintext, hdrBytes)
-
-	out := make([]byte, 0, len(hdrBytes)+len(ct))
-	out = append(out, hdrBytes...)
-	out = append(out, ct...)
-	return out, nil
-}
-
-// DecryptRatchet reverses EncryptRatchet. Handles out-of-order messages
-// by caching skipped message keys up to maxSkippedKeys per chain.
-func DecryptRatchet(ciphertext []byte, session *RatchetSession) ([]byte, error) {
-	if session == nil {
-		return nil, ErrRatchetSessionMissing
-	}
-	if len(ciphertext) < ratchetHeaderLen {
-		return nil, fmt.Errorf("messaging: ratchet ciphertext too short")
-	}
-	header, err := parseRatchetHeader(ciphertext[:ratchetHeaderLen])
-	if err != nil {
-		return nil, err
-	}
-	body := ciphertext[ratchetHeaderLen:]
-	hdrBytes := ciphertext[:ratchetHeaderLen]
-
-	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Try the skipped-keys cache first: maybe this is a late arrival.
-	key := skippedKey{pub: header.Pub, n: header.N}
-	if mk, ok := session.skipped[key]; ok {
-		pt, err := openMsgRoot(mk, hdrBytes, body)
-		if err != nil {
-			return nil, err
-		}
-		delete(session.skipped, key)
-		session.removeSkippedFIFO(key)
-		return pt, nil
-	}
-
-	// If the remote has rotated its ratchet key, we need a DH ratchet
-	// step. Cache any keys we'd skip in the old receive chain.
-	if !session.remotePubSet || session.remotePub != header.Pub {
-		if session.recvChainSet {
-			if err := session.stashSkippedRecv(session.remotePub, header.PrevN); err != nil {
-				return nil, err
-			}
-		}
-		if err := session.dhRatchetRecv(header.Pub); err != nil {
-			return nil, err
-		}
-		// Rotate our sending keys so the next outbound message starts
-		// a new sending chain.
-		if err := session.rotateSelfKeys(); err != nil {
-			return nil, err
-		}
-		if err := session.dhRatchetSend(); err != nil {
-			return nil, err
-		}
-	}
-
-	// Same chain — stash any skipped keys up to header.N, then derive.
-	if err := session.stashSkippedRecv(header.Pub, header.N); err != nil {
-		return nil, err
-	}
-
-	msgRoot, next := advanceChain(session.recvChain)
-	session.recvChain = next
-	session.recvN++
-
-	pt, err := openMsgRoot(msgRoot, hdrBytes, body)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRatchetDecryptFailed, err)
-	}
-	return pt, nil
-}
-
-// openMsgRoot derives the AEAD key+nonce from a 32-byte chain-advance
-// result (msgRoot) and opens the ciphertext with the header as AAD.
-// Used both for fresh chain steps and skipped-key cache hits: both store
-// the same 32-byte chain-advance output.
-func openMsgRoot(msgRoot [32]byte, aad, body []byte) ([]byte, error) {
-	key, nonce, err := deriveMsgKey(msgRoot)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := chacha20poly1305.New(key[:])
-	if err != nil {
-		return nil, err
-	}
-	pt, err := aead.Open(nil, nonce[:], body, aad)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRatchetDecryptFailed, err)
-	}
-	return pt, nil
-}
-
-// stashSkippedRecv advances the receive chain up to (but not including)
-// targetN, caching each derived message key in s.skipped. Caller must
-// hold s.mu.
-func (s *RatchetSession) stashSkippedRecv(pub [32]byte, targetN uint32) error {
-	if !s.recvChainSet {
-		return nil
-	}
-	if targetN <= s.recvN {
-		return nil
-	}
-	gap := targetN - s.recvN
-	if gap > maxSkippedKeys {
-		return fmt.Errorf("messaging: ratchet skipped-gap %d exceeds max %d", gap, maxSkippedKeys)
-	}
-	for i := s.recvN; i < targetN; i++ {
-		msgRoot, next := advanceChain(s.recvChain)
-		s.recvChain = next
-		k := skippedKey{pub: pub, n: i}
-		s.skipped[k] = msgRoot
-		s.skippedFIFO = append(s.skippedFIFO, k)
-		// Evict oldest if we're over cap.
-		for len(s.skippedFIFO) > maxSkippedKeys {
-			old := s.skippedFIFO[0]
-			s.skippedFIFO = s.skippedFIFO[1:]
-			delete(s.skipped, old)
-		}
-	}
-	s.recvN = targetN
-	return nil
-}
-
-// removeSkippedFIFO drops the given key from the FIFO tracker. Linear but
-// maxSkippedKeys is small.
-func (s *RatchetSession) removeSkippedFIFO(target skippedKey) {
-	for i, k := range s.skippedFIFO {
-		if k == target {
-			s.skippedFIFO = append(s.skippedFIFO[:i], s.skippedFIFO[i+1:]...)
-			return
-		}
+func newRatchetRegistry(own ed25519.PrivateKey) *ratchetRegistry {
+	return &ratchetRegistry{
+		own:      own,
+		rand:     rand.Reader,
+		logf:     log.Printf,
+		sessions: make(map[PeerID]*ratchetSession),
+		starts:   make(map[PeerID]map[[32]byte]bool),
 	}
 }
 
-// RatchetRegistry tracks per-peer sessions and peer capability flags
-// (i.e. whether each peer advertised ratchet support). Sessions are keyed
-// by PeerID (lowercase hex of the peer's Ed25519 identity pub); callers
-// with raw bytes should use PeerIDFromBytes to key in.
-type RatchetRegistry struct {
-	mu            sync.RWMutex
-	sessions      map[PeerID]*RatchetSession
-	supportsRatch map[PeerID]bool
-}
-
-// NewRatchetRegistry returns an empty registry.
-func NewRatchetRegistry() *RatchetRegistry {
-	return &RatchetRegistry{
-		sessions:      make(map[PeerID]*RatchetSession),
-		supportsRatch: make(map[PeerID]bool),
-	}
-}
-
-// AdvertiseCapability records whether a peer supports Version 1 (ratchet).
-// Called by the profile-ingest path when a signed profile is received.
-func (r *RatchetRegistry) AdvertiseCapability(peer PeerID, supportsRatchet bool) {
+// session returns the session with peer, making it from the identity keys
+// the first time.
+func (r *ratchetRegistry) session(peer PeerID) (*ratchetSession, error) {
 	r.mu.Lock()
-	r.supportsRatch[peer] = supportsRatchet
-	r.mu.Unlock()
-}
-
-// SupportsRatchet reports whether the peer advertised Version 1.
-func (r *RatchetRegistry) SupportsRatchet(peer PeerID) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.supportsRatch[peer]
-}
-
-// Session returns the stored session for a peer, or nil if absent.
-func (r *RatchetRegistry) Session(peer PeerID) *RatchetSession {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.sessions[peer]
-}
-
-// InstallSession stores a newly bootstrapped session.
-func (r *RatchetRegistry) InstallSession(peer PeerID, s *RatchetSession) {
-	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.sessions[peer]; ok {
+		return s, nil
+	}
+	k, err := deriveStartKeys(r.own, peer)
+	if err != nil {
+		return nil, err
+	}
+	st, err := newStartState(k, r.rand)
+	if err != nil {
+		return nil, err
+	}
+	s := &ratchetSession{st: st}
 	r.sessions[peer] = s
-	r.mu.Unlock()
+	return s, nil
 }
 
-// DropSession removes a session (e.g. on session reset / peer re-key).
-func (r *RatchetRegistry) DropSession(peer PeerID) {
+// acceptStart records pub as a session start accepted from peer; false when
+// this process has accepted it before.
+func (r *ratchetRegistry) acceptStart(peer PeerID, pub [32]byte) bool {
 	r.mu.Lock()
-	delete(r.sessions, peer)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	set := r.starts[peer]
+	if set == nil {
+		set = make(map[[32]byte]bool)
+		r.starts[peer] = set
+	}
+	if set[pub] {
+		return false
+	}
+	set[pub] = true
+	return true
 }
 
-// BootstrapSession establishes an initial ratchet session for a peer,
-// using long-term identity ECDH as the shared secret seed. initiator=true
-// for the party that will send the first ratchet message.
-func (r *RatchetRegistry) BootstrapSession(peer PeerID, ourPriv ed25519.PrivateKey, theirPub ed25519.PublicKey, initiator bool) (*RatchetSession, error) {
-	shared, err := sharedSecret(ourPriv, theirPub)
-	if err != nil {
-		return nil, fmt.Errorf("messaging: bootstrap session: %w", err)
-	}
-	var sess *RatchetSession
-	if initiator {
-		sess, err = NewRatchetSessionInitiator(shared, theirPub)
-	} else {
-		sess, err = NewRatchetSessionResponder(shared, ourPriv)
-	}
+// seal encrypts plaintext for peer on its session.
+func (r *ratchetRegistry) seal(peer PeerID, plaintext []byte) ([]byte, error) {
+	s, err := r.session(peer)
 	if err != nil {
 		return nil, err
 	}
-	r.InstallSession(peer, sess)
-	return sess, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.st.clone()
+	out, err := c.seal(plaintext, r.rand)
+	if err != nil {
+		return nil, err
+	}
+	s.st = c
+	return out, nil
 }

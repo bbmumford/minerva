@@ -15,7 +15,7 @@ Licensed under the MIT License; see LICENSE.
 
 `minerva/messaging` is the single, unified messaging front-door for every application built on the Minerva stack — Mercury today, future marketplace / collaboration / social apps tomorrow. It exposes one `Messenger` type that owns every chat-form capability the protocol supports: direct 1:1, group, broadcast, presence, receipts, attachments, edits, deletes, and store-and-forward relay.
 
-There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` with exactly 2 members **is** the direct-chat primitive — it simply upgrades its encryption to the double-ratchet path when both peers advertise `v1-ratchet`, otherwise it uses the same sender-key scheme a 3+ member Conversation uses. One type, one API, one authentication path, graceful downgrade when peers lack a capability.
+There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` with exactly 2 members **is** the direct-chat primitive — it always encrypts through the double ratchet with the other member, and a 3+ member Conversation through the sender-key scheme. One type, one API, one authentication path.
 
 ---
 
@@ -23,7 +23,7 @@ There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` 
 
 | #  | Capability                              | Type / method                                                          | Underlying primitive                                                | Status |
 |----|-----------------------------------------|------------------------------------------------------------------------|---------------------------------------------------------------------|--------|
-| 1  | Direct 1-to-1 encrypted chat            | 2-member `Conversation`                                                | Double-ratchet (v1) or sender-key fallback                          | Yes    |
+| 1  | Direct 1-to-1 encrypted chat            | 2-member `Conversation`                                                | Double ratchet, session made by each member alone                   | Yes    |
 | 2  | Group messaging (N &ge; 3)              | N-member `Conversation`                                                | Sender-key encryption + ORSet membership                            | Yes    |
 | 3  | Broadcast channels (1 &rarr; many)      | `Broadcast` (publisher) / `SubscribeBroadcast` (consumer)              | Signed records over Whisper `BroadcastOnly` topic                   | Yes    |
 | 4  | Persistent history                      | `Conversation.History(since)`                                          | CRDT-backed `Sequence` + per-message log                            | Yes    |
@@ -39,43 +39,23 @@ There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` 
 
 ---
 
-## 3. Capability advertisement
+## 3. Choosing the encryption path
 
-Peers advertise which wire features they speak as part of their signed profile gossip. The Messenger keeps a per-peer map and consults it on every Send so it can pick the richest commonly-supported path and gracefully degrade otherwise.
+Every peer runs the same build, so nothing about the path is negotiated or advertised. `Conversation.Send` picks it from the conversation's shape:
 
-### Capability constants
+- **2 members** — every send encrypts through the double-ratchet session with the other member, and is refused when that session cannot be made (a PeerID that is not an Ed25519 key, or a session with oneself).
+- **3+ members** — always the sender-key path; the double ratchet does not generalise cleanly to multi-party.
 
-| Constant                  | Value              | What it gates |
-|---------------------------|--------------------|---------------|
-| `CapabilityV1Ratchet`     | `"v1-ratchet"`     | Double-ratchet in 2-member conversations. Absent &rArr; sender-key. |
-| `CapabilityV2Attachments` | `"v2-attachments"` | `Attach` / `FetchAttachment` via the mesh `BlobStore`. |
-| `CapabilityV3Relay`       | `"v3-relay"`       | Store-and-forward buffering for offline peers. |
-| `CapabilityV4Edit`        | `"v4-edit"`        | `EditOf` resolution (reader-side opt-in). |
-| `CapabilityV5Delete`      | `"v5-delete"`      | Tombstone honouring (reader-side opt-in). |
-| `CapabilityV6Presence`    | `"v6-presence"`    | Presence / typing LWW channel. |
-| `CapabilityV7Receipts`    | `"v7-receipts"`    | Signed read-receipt channel. |
+### The two-member session
 
-### API
+The Messenger makes the session the first time it sends to or opens a message from the other member, from its own identity key and the other member's PeerID; nothing is exchanged first and either member may send first.
 
-```go
-// Tell the world we speak v1-ratchet (application layer re-emits in profile gossip).
-m.AdvertiseCapability(messaging.CapabilityV1Ratchet, true)
-
-// Record that a remote peer advertised a capability (called by the profile-ingest
-// path when a signed profile arrives).
-m.ObservePeerCapability(peerID, messaging.CapabilityV1Ratchet, true)
-
-// Query before using the feature.
-if m.SupportsFeature(peerID, messaging.CapabilityV1Ratchet) {
-    m.BootstrapRatchet(peerID, peerIdentityPub, true /* initiator */)
-}
-```
-
-### Automatic downgrade / upgrade
-
-- **Downgrade** — `Conversation.Send` inspects `shouldUseRatchet(remoteMembers)` on every send. If the peer has not advertised `v1-ratchet`, or no ratchet session has been bootstrapped, encryption falls back to the sender-key path for that send. No half-ratcheted state is ever committed.
-- **Upgrade** — When decrypting an inbound ciphertext tagged with `ciphertextVersionRatchet` (`0x01`), the Messenger calls `observeRatchetMessage(peer)` which flips that peer's `v1-ratchet` flag to `true`. A peer that silently drops the flag in its gossiped profile is still recognised once a single ratchet ciphertext lands.
-- **3+ member conversations** always route through sender-key regardless of flags — the double-ratchet does not generalise cleanly to multi-party.
+- **Roles.** L is the member whose PeerID (lowercase hex) is the lower, H the other. `S = X25519(own identity scalar, other's identity X25519 public)`, `RK0 = SHA-256("minerva/ratchet/seed" || S)`.
+- **L** draws a fresh ratchet key `E_L`; its first sending chain is `HKDF-SHA256(X25519(E_L, H's identity public), salt RK0, "minerva/ratchet/root")`, and only `E_L` starts the DH chain.
+- **H** keeps its identity key as its first DH ratchet key and sends its first turn on a side chain from a fresh key `E_H0`: `HKDF-SHA256(X25519(E_H0, L's identity public), salt RK0, "minerva/ratchet/first-turn")`, header `Pub = E_H0`. The side chain never moves the root. H's first receive step answers `E_L`; it then rotates and the ratchet runs as usual.
+- **Reading** a body tries, each on a copy of the session: the skipped-key cache, the receiving chain, L's first-turn chain, L's open first-turn slot, a DH receive step, and last the body as the first message of a fresh session start. When only the last opens, the other member restarted (sessions live in memory): the fresh session replaces the old one and the replacement is logged. A session-start key this process already accepted from that member is refused.
+- **Signatures.** A ratchet body is read only when its message's Ed25519 author signature verifies, so a forged start needs the claimed author's own key.
+- **Re-reads.** A ratchet message key serves once, so the Conversation keeps the plaintext of each ratchet message it opened and of each message it sent while the message is in History; `DecryptBody` returns it on every later read.
 
 ---
 
@@ -100,16 +80,10 @@ conv, err := m.OpenConversation(
     []messaging.PeerID{peerID},
 )
 
-// 3. Advertise ratchet capability + bootstrap if peer also has it.
-m.AdvertiseCapability(messaging.CapabilityV1Ratchet, true)
-if m.SupportsFeature(peerID, messaging.CapabilityV1Ratchet) {
-    _, _ = m.BootstrapRatchet(peerID, peerIdentityPub, true /* initiator */)
-}
-
-// 4. Send.
+// 3. Send: the double-ratchet session with the other member is made on first use.
 msg, err := conv.Send(ctx, []byte("Hello"))
 
-// 5. Receive.
+// 4. Receive.
 unsubscribe := conv.Subscribe(func(incoming messaging.Message) {
     body, err := conv.DecryptBody(&incoming)
     _ = body
@@ -117,27 +91,27 @@ unsubscribe := conv.Subscribe(func(incoming messaging.Message) {
 })
 defer unsubscribe()
 
-// 6. Edit.
+// 5. Edit.
 _, _ = conv.Edit(ctx, msg.ID, []byte("Hello (edited)"))
 
-// 7. Delete (gossipable tombstone).
+// 6. Delete (gossipable tombstone).
 _ = conv.Delete(ctx, msg.ID)
 
-// 8. Attach a file. Attach uploads the encrypted blob and returns a reference;
+// 7. Attach a file. Attach uploads the encrypted blob and returns a reference;
 //    MarshalAttachmentBody packs a text caption + the attachment into a message body.
 att, err := m.Attach(ctx, fileBytes, "image/png", "photo.png")
 body, _ := messaging.MarshalAttachmentBody("", []messaging.Attachment{*att})
 _, _ = conv.SendKind(ctx, body, messaging.KindAttachment, "" /* replyTo */, "" /* editOf */)
 
-// 9. Presence / typing indicator.
+// 8. Presence / typing indicator.
 presence, _ := m.Presence(conv.ID(), 30*time.Second)
 _ = presence.SetState(ctx, messaging.StateTyping)
 
-// 10. Read receipts.
+// 9. Read receipts.
 receipts, _ := m.Receipts(conv.ID())
 _ = receipts.MarkRead(ctx, msg.ID)
 
-// 11. Broadcast — e.g. a seller announcing shipping updates to all subscribers.
+// 10. Broadcast — e.g. a seller announcing shipping updates to all subscribers.
 bcast, _ := m.OpenBroadcast(messaging.ChannelID("seller-updates:" + sellerID))
 _, _ = bcast.Publish(ctx, []byte("Order shipped"))
 ```
@@ -211,19 +185,9 @@ The hook fires exactly once per successful `Conversation.Send` or `Broadcast.Pub
 
 ---
 
-## 10. Versioning
+## 10. Wire form
 
-- Wire-format changes that break interop **always** come with a new capability version. Old peers simply never see the flag and keep using the previous version.
-- New peers negotiate the **highest commonly-supported** version on a per-peer basis via `SupportsFeature`.
-- The version byte on every encrypted body (`ciphertextVersionSenderKey = 0x00`, `ciphertextVersionRatchet = 0x01`) lets the decrypt path pick the right branch without advance negotiation, which is what makes the automatic-upgrade flow in &sect;3 possible.
-
-Adding a new capability is a three-step patch:
-
-1. Add a `CapabilityVxName` constant in `sdk.go`.
-2. Gate the new behaviour behind `SupportsFeature(peer, CapabilityVxName)`.
-3. Have the application layer emit the flag in its profile gossip when the local build supports it.
-
-No centrally-managed version registry — peers discover each other's capability set live.
+Every peer runs one build, so the wire has one form and no per-peer versions. The leading byte on every encrypted body names its encryption path (`ciphertextVersionSenderKey = 0x00`, `ciphertextVersionRatchet = 0x01`) so the decrypt path picks the branch without side-band metadata; a byte naming neither is refused.
 
 ---
 

@@ -8,24 +8,22 @@
  * instances per-ID so repeat calls return the same handle; this keeps
  * subscription fan-out cheap.
  *
- * Session B additions:
- *   - RatchetRegistry  — per-peer double-ratchet sessions, accessed via
- *     (*Messenger).RatchetFor(peer).
+ * The Messenger also holds:
+ *   - the double-ratchet sessions of its two-member conversations, made
+ *     from the identity keys and reached only through a Conversation.
  *   - AttachmentService — Attach / FetchAttachment methods wrap the
  *     package-level AttachBlob / FetchBlob while letting the Messenger
  *     hold the BlobStore handle.
  *   - MessageRelay — store-and-forward relay for offline recipients,
  *     enabled via (*Messenger).EnableRelay.
- *   - Capability registry — AdvertiseCapability / SupportsFeature drive
- *     per-peer feature flags (v1-ratchet, v2-attachments, …).
  *
  * A Conversation with exactly 2 members IS the direct-chat primitive.
- * There is no separate DirectChannel type. When both participants of a
- * 2-member Conversation advertise CapabilityV1Ratchet, Send routes
- * encryption through the per-peer double-ratchet session; otherwise the
- * sender-key path is used. 3+ member Conversations always use the
- * sender-key path because the double-ratchet does not generalise
- * cleanly to multi-party.
+ * There is no separate DirectChannel type. Send in a 2-member
+ * Conversation always encrypts through the double-ratchet session with
+ * the other member, which each member makes alone from its own identity
+ * key and the other's PeerID; the path is chosen by the conversation's
+ * shape alone. 3+ member Conversations always use the sender-key path
+ * because the double-ratchet does not generalise cleanly to multi-party.
  */
 package messaging
 
@@ -37,19 +35,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-)
-
-// Capability strings advertised by peers. Matched verbatim between peers,
-// so adding a new flavour requires updating both sides or downgrading to
-// the closest supported predecessor.
-const (
-	CapabilityV1Ratchet     = "v1-ratchet"
-	CapabilityV2Attachments = "v2-attachments"
-	CapabilityV3Relay       = "v3-relay"
-	CapabilityV4Edit        = "v4-edit"
-	CapabilityV5Delete      = "v5-delete"
-	CapabilityV6Presence    = "v6-presence"
-	CapabilityV7Receipts    = "v7-receipts"
 )
 
 // messageSentCounterHook is an optional observability hook wired by a
@@ -124,20 +109,10 @@ type Messenger struct {
 	// them.
 	exchangeKeys map[PeerID][32]byte
 
-	// Session B additions — always non-nil after NewMessenger.
-	Ratchet     *RatchetRegistry
+	// Always non-nil after NewMessenger.
+	ratchet     *ratchetRegistry
 	Attachments *AttachmentService
 	relay       *MessageRelay
-
-	// Per-peer capability map. capabilities[peer][cap] = true means the
-	// peer advertised the capability as enabled; absence means the peer
-	// has not advertised it (treated as disabled).
-	capMu        sync.RWMutex
-	capabilities map[PeerID]map[string]bool
-
-	// identityPriv caches the ed25519 private key once at construction so
-	// BootstrapRatchet doesn't need to re-read Identity on every call.
-	identityPriv ed25519.PrivateKey
 }
 
 // NewMessenger constructs a Messenger. The identity's Ed25519 seed is
@@ -188,10 +163,8 @@ func NewMessengerWithExchange(ident Identity, exch *ExchangeIdentity, trans Tran
 		receipts:      make(map[ChannelID]*ReceiptChannel),
 		presence:      make(map[ChannelID]*PresenceChannel),
 		exchangeKeys:  make(map[PeerID][32]byte),
-		Ratchet:       NewRatchetRegistry(),
+		ratchet:       newRatchetRegistry(privCopy),
 		Attachments:   &AttachmentService{},
-		capabilities:  make(map[PeerID]map[string]bool),
-		identityPriv:  privCopy,
 	}, nil
 }
 
@@ -229,11 +202,10 @@ func (m *Messenger) OpenConversation(id ChannelID, initialMembers []PeerID) (*Co
 	}
 	m.mu.Unlock()
 
-	c, err := NewConversation(id, m.identity, m.exchange, m.trans)
+	c, err := newConversation(id, m.identity, m.exchange, m.trans, m)
 	if err != nil {
 		return nil, err
 	}
-	c.installRatchetBridge(m)
 
 	m.mu.Lock()
 	m.conversations[id] = c
@@ -358,105 +330,18 @@ func (m *Messenger) RegisterPeerExchange(peer PeerID, pub [32]byte) {
 	}
 }
 
-// --- Capability registry --------------------------------------------------
-
-// AdvertiseCapability records that the local node (or a peer, when
-// peer=="") supports cap. When the local flag changes it is meant to be
-// gossiped by the application via the profile system; this method is the
-// bookkeeping half of that flow. For bookkeeping about a remote peer the
-// caller should use ObservePeerCapability — kept as a distinct method so
-// that local self-advertisement cannot be spoofed by a peer handler.
-func (m *Messenger) AdvertiseCapability(cap string, enabled bool) {
-	m.ObservePeerCapability(m.identity.PeerID(), cap, enabled)
-	// Keep the ratchet registry in sync for the canonical v1-ratchet flag
-	// so downstream code reading m.Ratchet directly sees a consistent
-	// view even if it never consults the general capability map.
-	if cap == CapabilityV1Ratchet {
-		m.Ratchet.AdvertiseCapability(m.identity.PeerID(), enabled)
-	}
-}
-
-// ObservePeerCapability records a capability flag advertised by peer.
-// Typically invoked by the profile-ingest path when a signed profile is
-// received; exposed separately from AdvertiseCapability to keep the
-// "self vs. peer" intent explicit.
-func (m *Messenger) ObservePeerCapability(peer PeerID, cap string, enabled bool) {
-	m.capMu.Lock()
-	bucket, ok := m.capabilities[peer]
-	if !ok {
-		bucket = make(map[string]bool)
-		m.capabilities[peer] = bucket
-	}
-	bucket[cap] = enabled
-	m.capMu.Unlock()
-	if cap == CapabilityV1Ratchet {
-		m.Ratchet.AdvertiseCapability(peer, enabled)
-	}
-}
-
-// SupportsFeature reports whether peer advertised cap as enabled. Unknown
-// peers / unknown capabilities return false (fail-closed).
-func (m *Messenger) SupportsFeature(peer PeerID, cap string) bool {
-	m.capMu.RLock()
-	defer m.capMu.RUnlock()
-	bucket, ok := m.capabilities[peer]
-	if !ok {
-		return false
-	}
-	return bucket[cap]
-}
-
 // --- Ratchet bridge -------------------------------------------------------
 
-// RatchetFor returns the per-peer double-ratchet session, or nil if none
-// has been bootstrapped. Callers that expect to begin sending before any
-// peer message has arrived should call BootstrapRatchet first.
-func (m *Messenger) RatchetFor(peer PeerID) *RatchetSession {
-	return m.Ratchet.Session(peer)
+// sealTo implements ratchetBridge for *Messenger: plain encrypted on the
+// session with peer, made on first use.
+func (m *Messenger) sealTo(peer PeerID, plain []byte) ([]byte, error) {
+	return m.ratchet.seal(peer, plain)
 }
 
-// BootstrapRatchet initiates the double-ratchet session with peer using
-// their Ed25519 identity public key. initiator=true means the local node
-// will send first (typical for the party that opens a 1:1 conversation).
-// The session is cached in the Ratchet registry and returned.
-func (m *Messenger) BootstrapRatchet(peer PeerID, peerIdentityPub ed25519.PublicKey, initiator bool) (*RatchetSession, error) {
-	if sess := m.Ratchet.Session(peer); sess != nil {
-		return sess, nil
-	}
-	return m.Ratchet.BootstrapSession(peer, m.identityPriv, peerIdentityPub, initiator)
-}
-
-// shouldUseRatchet implements ratchetBridge for *Messenger. We route
-// through the ratchet only for two-party conversations where both sides
-// have advertised CapabilityV1Ratchet and a session has been
-// bootstrapped; anything else falls back to sender-key to avoid the
-// half-ratcheted state.
-func (m *Messenger) shouldUseRatchet(remoteMembers []PeerID) bool {
-	if len(remoteMembers) != 1 {
-		return false
-	}
-	peer := remoteMembers[0]
-	if !m.SupportsFeature(peer, CapabilityV1Ratchet) {
-		return false
-	}
-	if !m.SupportsFeature(m.identity.PeerID(), CapabilityV1Ratchet) {
-		return false
-	}
-	return m.Ratchet.Session(peer) != nil
-}
-
-// ratchetSessionFor implements ratchetBridge for *Messenger.
-func (m *Messenger) ratchetSessionFor(peer PeerID) *RatchetSession {
-	return m.Ratchet.Session(peer)
-}
-
-// observeRatchetMessage marks peer as clearly supporting v1-ratchet.
-// Called when we successfully decode a ratchet-version ciphertext from
-// that peer. This gives us a second source of truth alongside the
-// profile-declared capability so a peer that silently drops the flag mid-
-// session can still be recognised.
-func (m *Messenger) observeRatchetMessage(peer PeerID) {
-	m.ObservePeerCapability(peer, CapabilityV1Ratchet, true)
+// openFrom implements ratchetBridge for *Messenger: a ratchet body from peer
+// opened through its session, or as a fresh session start that replaces it.
+func (m *Messenger) openFrom(peer PeerID, body []byte) ([]byte, error) {
+	return m.ratchet.open(peer, body)
 }
 
 // --- Attachments ----------------------------------------------------------
