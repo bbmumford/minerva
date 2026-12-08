@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/bbmumford/minerva/compare/v0.3.0...v0.4.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* the ratchet is reached only through the Conversation. RatchetSession, RatchetRegistry, NewRatchetRegistry, NewRatchetSessionInitiator, NewRatchetSessionResponder, EncryptRatchet, DecryptRatchet, NewConversation, ErrRatchetDowngrade, the Messenger's Ratchet field and its BootstrapRatchet, RatchetFor, AdvertiseCapability, ObservePeerCapability and SupportsFeature methods, and the CapabilityV* constants are removed; OpenConversation opens every conversation.
+
+### Features
+
+* a two-member conversation always uses the double ratchet, which each member starts alone so either may send first ([2575264](https://github.com/bbmumford/minerva/commit/2575264b5194d7bec734a4197fefbb605cf2de4d))
+
 ## [0.3.0](https://github.com/bbmumford/minerva/compare/v0.2.0...v0.3.0) (2026-12-03)
 
 
