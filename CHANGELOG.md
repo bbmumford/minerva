@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0](https://github.com/bbmumford/minerva/compare/v0.4.0...v0.5.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* minerva's services and gossip publish on the host's swarm node instead of whisper, and a native process joins the mesh through a relay with DialRelay, framing as a WebSocket client
+
+### Features
+
+* minerva's services and gossip publish on the host's swarm node instead of whisper, and a native process joins the mesh through a relay with DialRelay, framing as a WebSocket client ([5dbae15](https://github.com/bbmumford/minerva/commit/5dbae1570a6ba3483c6bd6d452efa6bad815f120))
+
+
+### Bug Fixes
+
+* minerva requires golang.org/x/net v0.64.0, whose idna package checks each DNS label's length before converting a hostname, so a long invalid hostname no longer costs unbounded CPU ([6799c58](https://github.com/bbmumford/minerva/commit/6799c5805f54cfb7f15fa2c5e4ec2c4d98eb221a))
+* nativePRFSalt is built only where a native passkey implementation calls it (linux and darwin with cgo, windows), the relay and hello tests check every Close and the error each Run or Accept returns when its connection ends, and DialRelay and the relay's ServeHTTP declare their connection without a redundant net.Conn type ([aa0c854](https://github.com/bbmumford/minerva/commit/aa0c8543439025872923d586dd69d7c804a66422))
+
 ## [0.4.0](https://github.com/bbmumford/minerva/compare/v0.3.0...v0.4.0) (2026-12-08)
 
 
