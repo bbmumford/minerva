@@ -28,7 +28,7 @@ func DialRelay(ctx context.Context, url string) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sdk: dial relay %s: %w", url, err)
 	}
-	var conn net.Conn = raw
+	conn := raw
 	if br != nil {
 		conn = bufferedConn{Conn: raw, r: io.MultiReader(br, raw)}
 	}

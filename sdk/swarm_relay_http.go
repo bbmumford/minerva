@@ -32,7 +32,7 @@ func (r *RelayTransport) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		return
 	}
-	var conn net.Conn = raw
+	conn := raw
 	if rw != nil && rw.Reader.Buffered() > 0 {
 		conn = bufferedConn{Conn: raw, r: io.MultiReader(rw.Reader, raw)}
 	}

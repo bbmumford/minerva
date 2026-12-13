@@ -69,6 +69,15 @@ func runEnd(t *testing.T, priv ed25519.PrivateKey, c net.Conn) *connEnd {
 
 func (e *connEnd) joins() int { e.mu.Lock(); defer e.mu.Unlock(); return len(e.joined) }
 
+// closeChecked closes c and fails the test when Close reports an error; a
+// test defers it where it would defer c.Close().
+func closeChecked(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -176,8 +185,12 @@ func TestConnTransportCarriesFramesBetweenTheTwoProvedEnds(t *testing.T) {
 		t.Fatalf("Send to another node = %v, want ErrNotThePeer", err)
 	}
 	_ = a.t.Close()
-	waitErr(t, a.done)
-	waitErr(t, b.done)
+	if err := waitErr(t, a.done); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Run of the end that closed = %v, want io.ErrClosedPipe", err)
+	}
+	if err := waitErr(t, b.done); !errors.Is(err, io.EOF) {
+		t.Fatalf("Run of the other end = %v, want io.EOF", err)
+	}
 	if len(a.left) != 1 || a.left[0] != idB || len(b.left) != 1 || b.left[0] != idA {
 		t.Fatalf("left %v / %v, want each other once", a.left, b.left)
 	}
@@ -361,7 +374,7 @@ func TestComposeSwarmNodeRefusesMissingOrMismatchedDependencies(t *testing.T) {
 		t.Fatal("a transport was built over no connection")
 	}
 	ca, cb := net.Pipe()
-	defer cb.Close()
+	defer closeChecked(t, cb)
 	_, otherPriv := newKey(t)
 	other, err := NewConnTransport(otherPriv, ca)
 	if err != nil {

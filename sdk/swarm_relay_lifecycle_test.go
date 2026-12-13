@@ -8,6 +8,7 @@ package sdk
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -88,7 +89,7 @@ func TestARelayClosesAConnectionThatNeverProvesItself(t *testing.T) {
 	}
 	r.helloTimeout = 50 * time.Millisecond
 	ca, cb := net.Pipe()
-	defer cb.Close()
+	defer closeChecked(t, cb)
 	done := accept(r, ca)
 	expectClosed(t, cb)
 	if err := waitErr(t, done); err == nil {
@@ -109,24 +110,26 @@ func TestARelayRefusesAConnectionBeyondItsBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.maxConns = 2
-	defer r.Close()
+	defer closeChecked(t, r)
 	a1, b1 := net.Pipe()
 	a2, b2 := net.Pipe()
-	defer b2.Close()
+	defer closeChecked(t, b2)
 	first := accept(r, a1)
 	accept(r, a2)
 	waitFor(t, func() bool { return held(r) == 2 })
 	a3, b3 := net.Pipe()
-	defer b3.Close()
+	defer closeChecked(t, b3)
 	if err := waitErr(t, accept(r, a3)); !errors.Is(err, ErrRelayFull) {
 		t.Fatalf("Accept beyond the bound = %v, want ErrRelayFull", err)
 	}
 	expectClosed(t, b3)
 	_ = b1.Close()
-	waitErr(t, first)
+	if err := waitErr(t, first); !errors.Is(err, io.EOF) {
+		t.Fatalf("Accept of a connection whose other end closed in its hello = %v, want io.EOF", err)
+	}
 	waitFor(t, func() bool { return held(r) == 1 })
 	a4, b4 := net.Pipe()
-	defer b4.Close()
+	defer closeChecked(t, b4)
 	accept(r, a4)
 	waitFor(t, func() bool { return held(r) == 2 })
 }
@@ -143,7 +146,7 @@ func TestRelayCloseEndsPendingAndProvedConnectionsAndWaits(t *testing.T) {
 	// connection ends, so Close returning first would show it does not wait.
 	r.OnPeerLeave(func(swarm.NodeID) { time.Sleep(100 * time.Millisecond) })
 	pa, pb := net.Pipe()
-	defer pb.Close()
+	defer closeChecked(t, pb)
 	pending := accept(r, pa)
 	browserPub, browserPriv := newKey(t)
 	ba, bb := net.Pipe()
@@ -154,20 +157,28 @@ func TestRelayCloseEndsPendingAndProvedConnectionsAndWaits(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- r.Close() }()
 	select {
-	case <-closed:
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close = %v, want nil", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close did not return")
 	}
 	for name, done := range map[string]chan error{"pending": pending, "proved": proved} {
 		select {
-		case <-done:
+		case err := <-done:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("the %s connection's Accept = %v, want io.ErrClosedPipe", name, err)
+			}
 		default:
 			t.Fatalf("Close returned while the %s connection's Accept still ran", name)
 		}
 	}
-	waitErr(t, browser.done)
+	if err := waitErr(t, browser.done); !errors.Is(err, io.EOF) {
+		t.Fatalf("the browser's Run = %v, want io.EOF", err)
+	}
 	a, b := net.Pipe()
-	defer b.Close()
+	defer closeChecked(t, b)
 	if err := r.Accept(a); !errors.Is(err, ErrRelayClosed) {
 		t.Fatalf("Accept after Close = %v, want ErrRelayClosed", err)
 	}
@@ -241,7 +252,7 @@ func TestJoinRelayGivesUpOnARelayThatNeverProvesItself(t *testing.T) {
 		t.Fatal(err)
 	}
 	ca, cb := net.Pipe()
-	defer ca.Close()
+	defer closeChecked(t, ca)
 	done := make(chan error, 1)
 	go func() {
 		s, err := joinRelay(context.Background(), kp, cb, 50*time.Millisecond)

@@ -38,7 +38,7 @@ func TestANativeProcessJoinsTheMeshThroughARelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer closeChecked(t, s)
 	self := idOf(t, kp.PublicKey)
 	waitFor(t, func() bool { return h.relay.Authenticated(self) })
 	var atNode, atHost collector
@@ -80,12 +80,13 @@ func TestDialRelayMasksWhatItSends(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	masked := make(chan bool, 1)
+	closed := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _, _, err := ws.UpgradeHTTP(r, w)
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { closed <- conn.Close() }()
 		h, err := ws.ReadHeader(conn)
 		if err != nil {
 			return
@@ -97,7 +98,7 @@ func TestDialRelayMasksWhatItSends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer closeChecked(t, c)
 	if _, err := c.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -108,5 +109,13 @@ func TestDialRelayMasksWhatItSends(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("the relay received no frame")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("closing the relay's end = %v, want nil", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the relay's end was never closed")
 	}
 }

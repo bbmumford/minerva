@@ -80,7 +80,7 @@ func dialBrowser(t *testing.T, h *relayHost) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var c net.Conn = raw
+	c := raw
 	if br != nil {
 		c = bufConn{Conn: raw, r: io.MultiReader(br, raw)}
 	}
@@ -137,7 +137,7 @@ func TestABrowserJoinsTheMeshThroughARelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer closeChecked(t, s)
 	if s.Relay() != h.id {
 		t.Fatalf("the session proved %q, want the relay %q", s.Relay(), h.id)
 	}
@@ -169,7 +169,7 @@ func TestABrowserJoinsTheMeshThroughARelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer closeChecked(t, s2)
 	second := idOf(t, kp2.PublicKey)
 	if err := s2.Node().Broadcast("market.t", []byte("from-second")); err != nil {
 		t.Fatal(err)

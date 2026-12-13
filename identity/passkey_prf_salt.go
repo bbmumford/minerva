@@ -1,4 +1,4 @@
-//go:build !js
+//go:build (linux && cgo && !android && !js) || (darwin && cgo && !js) || windows
 
 package identity
 
@@ -9,6 +9,10 @@ import "crypto/sha256"
 // the SAME salt formula as the browser (see passkey_browser.go prfSalt) so
 // that a credential registered in one environment can be used to unlock the
 // wallet in the other.
+//
+// The build constraint is the union of its callers' (passkey_linux.go,
+// passkey_macos.go, passkey_windows.go), so every build that compiles it
+// calls it.
 func nativePRFSalt(rpID string) []byte {
 	h := sha256.Sum256([]byte("minerva-prf-salt:" + rpID))
 	return h[:]
