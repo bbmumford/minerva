@@ -8,9 +8,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
-	"runtime/debug"
-	"strconv"
 	"sync"
 	"time"
 
@@ -18,7 +15,8 @@ import (
 	"github.com/bbmumford/minerva/identity"
 	"github.com/bbmumford/minerva/persistence"
 	pmem "github.com/bbmumford/minerva/persistence/memory"
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/swarm"
+	sgossip "github.com/bbmumford/swarm/gossip"
 )
 
 // stopTimeout bounds how long Node.Stop will wait for in-flight
@@ -52,10 +50,12 @@ type Node struct {
 	// persistence is the backing store for state (memory by default).
 	persistence persistence.Store
 
-	// whisperEngine is the gossip broadcast engine (nil until wired).
-	whisperEngine *whisper.Engine
-	// ownsEngine indicates whether Stop() should call whisperEngine.Stop().
-	ownsEngine bool
+	// swarmNode is the host's swarm node broadcasts go out on (nil until
+	// wired). The host composes and stops it; the Node never does.
+	swarmNode SwarmNode
+	// pex is the host's peer-exchange manager the PEX discovery layer reads
+	// (nil until wired).
+	pex *sgossip.PEXManager
 
 	// sessions maps peer IDs to active Aether sessions.
 	sessions map[string]aether.Session
@@ -135,9 +135,8 @@ func (n *Node) AddLifecycleHook(hook LifecycleHook) error {
 }
 
 // Start initialises the node: loads identity, brings up configured discovery
-// mechanisms, starts the Whisper engine (if one was wired with SetWhisperEngine
-// but not yet started — ownership is external), and runs all registered
-// lifecycle hooks (gossip SyncManager, etc.).
+// mechanisms, and runs all registered lifecycle hooks (gossip SyncManager,
+// etc.). The swarm node is the host's and is already running.
 func (n *Node) Start(ctx context.Context) error {
 	n.mu.Lock()
 	if n.started {
@@ -193,19 +192,15 @@ func (n *Node) Start(ctx context.Context) error {
 	// --- Discovery ---------------------------------------------------------
 	layers := platformDiscoverers(n.config, string(n.peerID), n.identity.PrivateKey, n.peerPublicKey)
 
-	// PEX discovery — enabled only when the caller asked for it AND a Whisper
-	// engine constructed with whisper.WithPEX has been wired via
-	// SetWhisperEngine / SetWhisperEngineOwned. The engine's PEXManager()
-	// accessor returns nil when PEX wasn't configured at construction time;
-	// we treat that as a config error (log + continue) rather than a crash.
+	// PEX discovery — enabled only when the caller asked for it AND the host
+	// wired its peer-exchange manager with SetPEXManager. A missing manager
+	// is a config error (log + continue) rather than a crash.
 	if n.config.EnablePEX {
 		n.mu.RLock()
-		engine := n.whisperEngine
+		pexMgr := n.pex
 		n.mu.RUnlock()
-		if engine == nil {
-			log.Printf("minerva: EnablePEX set but no Whisper engine wired — skipping PEX discovery")
-		} else if pexMgr := engine.PEXManager(); pexMgr == nil {
-			log.Printf("minerva: EnablePEX set but Whisper engine was not constructed with WithPEX — skipping PEX discovery")
+		if pexMgr == nil {
+			log.Printf("minerva: EnablePEX set but no PEX manager wired — skipping PEX discovery")
 		} else {
 			layers = append(layers, pexDiscoveryLayer(pexMgr, string(n.peerID)))
 		}
@@ -246,7 +241,7 @@ func (n *Node) Start(ctx context.Context) error {
 }
 
 // Stop gracefully shuts down the node — stops hooks in reverse, cancels
-// discovery, stops the Whisper engine if owned, and closes persistence.
+// discovery, and closes persistence. The host's swarm node keeps running.
 func (n *Node) Stop() error {
 	n.mu.Lock()
 	if !n.started {
@@ -256,8 +251,6 @@ func (n *Node) Stop() error {
 	hooks := n.startedHooks
 	n.startedHooks = nil
 	cancel := n.cancel
-	engine := n.whisperEngine
-	ownsEngine := n.ownsEngine
 	store := n.persistence
 	// Drain per-session accept-loop cancels under the lock so we don't
 	// race a concurrent RegisterSession.
@@ -304,11 +297,6 @@ func (n *Node) Stop() error {
 		cancel()
 	}
 	n.stopDiscovery()
-
-	// Stop Whisper engine only if the Node owns it.
-	if engine != nil && ownsEngine {
-		engine.Stop()
-	}
 
 	// Flush/close persistence last so in-flight hook writes are captured.
 	if store != nil {
@@ -368,19 +356,20 @@ func (n *Node) Identity() *identity.Keypair {
 	return n.identity
 }
 
-// Broadcast publishes data to a Whisper topic. Requires a whisper engine to be wired.
+// Broadcast sends data as a broadcast on topic through the host's swarm
+// node. Requires a node to be wired.
 func (n *Node) Broadcast(topic string, data []byte) error {
 	n.mu.RLock()
-	engine := n.whisperEngine
+	node := n.swarmNode
 	started := n.started
 	n.mu.RUnlock()
 	if !started {
 		return ErrNotStarted
 	}
-	if engine == nil {
+	if node == nil {
 		return ErrNotStarted
 	}
-	return engine.Publish(topic, data)
+	return node.Broadcast(swarm.Topic(topic), data)
 }
 
 // StreamConfig configures a named application stream to a peer.
@@ -428,242 +417,18 @@ func (n *Node) OpenStreamTo(ctx context.Context, peerID string, config StreamCon
 	return NewStream(config.Name, peerID, raw), nil
 }
 
-// SetWhisperEngine wires a Whisper engine for broadcast. Called during setup.
-// By default the Node does NOT take ownership — the caller is responsible for
-// stopping the engine. Use SetWhisperEngineOwned to transfer ownership.
-func (n *Node) SetWhisperEngine(engine *whisper.Engine) {
+// SetSwarmNode wires the host's swarm node for broadcast. Called during
+// setup. The host composes, starts and stops the node; the Node only sends
+// and subscribes on it.
+func (n *Node) SetSwarmNode(node SwarmNode) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.whisperEngine = engine
-	n.ownsEngine = false
+	n.swarmNode = node
 }
 
-// SetWhisperEngineOwned wires a Whisper engine and transfers ownership so that
-// Node.Stop() calls engine.Stop().
-func (n *Node) SetWhisperEngineOwned(engine *whisper.Engine) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.whisperEngine = engine
-	n.ownsEngine = true
-}
-
-// WhisperEngine returns the wired Whisper engine (may be nil).
-func (n *Node) WhisperEngine() *whisper.Engine {
+// SwarmNode returns the wired swarm node (may be nil).
+func (n *Node) SwarmNode() SwarmNode {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.whisperEngine
-}
-
-// RegisterSession registers an active Aether session for a peer and
-// starts a dedicated accept-loop goroutine that dispatches inbound
-// streams to registered handlers (see OnStream). The loop runs until
-// the session's AcceptStream returns an error (peer disconnect / close)
-// or UnregisterSession / Stop cancels it.
-//
-// Registering a session twice for the same peer replaces the first and
-// cancels its accept-loop.
-//
-// Node MUST be started (see Start) before RegisterSession is called —
-// calling it pre-Start returns ErrNotStarted. This avoids a leak window
-// where Start would overwrite the sessions / sessionCancels maps (losing
-// the pre-Start registration) while the accept-loop goroutine keeps
-// running against the orphaned state.
-func (n *Node) RegisterSession(peerID string, session aether.Session) error {
-	n.mu.Lock()
-	if !n.started {
-		n.mu.Unlock()
-		return ErrNotStarted
-	}
-	// If we already have a loop for this peer, cancel it before replacing.
-	if prev, ok := n.sessionCancels[peerID]; ok && prev != nil {
-		prev()
-		delete(n.sessionCancels, peerID)
-	}
-	if n.sessions == nil {
-		n.sessions = make(map[string]aether.Session)
-	}
-	if n.sessionCancels == nil {
-		n.sessionCancels = make(map[string]context.CancelFunc)
-	}
-	n.sessions[peerID] = session
-
-	// Accept-loop ctx is a standalone cancellable derived from Background
-	// — we track the cancel in sessionCancels so Stop() / UnregisterSession
-	// can tear it down explicitly without depending on the node's
-	// run-context lifetime.
-	loopCtx, cancel := context.WithCancel(context.Background())
-	n.sessionCancels[peerID] = cancel
-	n.sessionLoops.Add(1)
-	n.mu.Unlock()
-
-	go n.runSessionAcceptLoop(loopCtx, peerID, session)
-	return nil
-}
-
-// UnregisterSession removes a peer's Aether session and cancels its
-// accept-loop (if any). Safe to call for a peer that was never registered.
-func (n *Node) UnregisterSession(peerID string) {
-	n.mu.Lock()
-	delete(n.sessions, peerID)
-	cancel, ok := n.sessionCancels[peerID]
-	if ok {
-		delete(n.sessionCancels, peerID)
-	}
-	n.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-// runSessionAcceptLoop drains inbound streams from one session and
-// dispatches each to the handler registered for its StreamID. Streams
-// with no registered handler are closed immediately so the peer is not
-// kept waiting.
-//
-// A panic in raw.Config(), NewStream, or any of the pre-dispatch
-// bookkeeping is recovered so one bad inbound stream cannot terminate
-// the whole accept loop (which would silently kill dispatch for every
-// future stream on this peer's session).
-func (n *Node) runSessionAcceptLoop(ctx context.Context, peerID string, session aether.Session) {
-	defer n.sessionLoops.Done()
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("minerva: accept loop panicked for peer=%s: %v\n%s", peerID, r, debug.Stack())
-		}
-	}()
-	for {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-		if session.IsClosed() {
-			return
-		}
-		raw, err := session.AcceptStream(ctx)
-		if err != nil {
-			// Peer closed the session, ctx cancelled, or a transient
-			// error. The session is already marked closed in the
-			// first two cases; we exit in all cases because once
-			// AcceptStream has returned an error the session can no
-			// longer produce new streams.
-			return
-		}
-		streamID := raw.Config().StreamID
-
-		n.streamMu.RLock()
-		handler := n.streamHandlers[streamID]
-		n.streamMu.RUnlock()
-
-		if handler == nil {
-			// No registered handler — close the stream so the peer
-			// observes a prompt teardown rather than a silent hang.
-			log.Printf("minerva: no handler for inbound stream id=%d peer=%s — closing", streamID, peerID)
-			_ = raw.Close()
-			continue
-		}
-
-		// Wrap the raw aether.Stream in minerva's *Stream for the
-		// handler so we surface the same surface consumers already
-		// use (plutus/blob.AetherStream, etc.).
-		wrapped := NewStream(fmt.Sprintf("inbound:%d", streamID), peerID, raw)
-		n.sessionLoops.Add(1)
-		go func(pid string, sid uint64, s *Stream, h StreamHandler) {
-			defer n.sessionLoops.Done()
-			defer func() {
-				if err := s.Close(); err != nil {
-					log.Printf("minerva: close inbound stream peer=%s: %v", pid, err)
-				}
-			}()
-			// A panicking handler MUST NOT take down the accept
-			// loop — we log + stack trace here and let the
-			// accept loop keep dispatching subsequent streams.
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("minerva: stream handler panicked for streamID=%d peer=%s: %v\n%s",
-						sid, pid, r, debug.Stack())
-				}
-			}()
-			if err := h.HandleStream(ctx, identity.PeerID(pid), s); err != nil {
-				log.Printf("minerva: stream handler peer=%s stream=%d: %v", pid, sid, err)
-			}
-		}(peerID, streamID, wrapped, handler)
-	}
-}
-
-// HandlerForStream returns the handler currently registered for the
-// given Aether StreamID, or nil. Primarily useful for tests that want
-// to drive a handler directly without going through a live session.
-func (n *Node) HandlerForStream(streamID uint64) StreamHandler {
-	n.streamMu.RLock()
-	defer n.streamMu.RUnlock()
-	return n.streamHandlers[streamID]
-}
-
-// OnStream registers a handler for inbound streams with the given Aether
-// StreamID. Passing a nil handler removes the registration.
-//
-// Registering a handler while one already exists replaces the previous
-// handler and logs a warning — in-flight stream goroutines continue to
-// use the previously-captured reference until they return.
-//
-// Thread-safe; callable before or after Start.
-func (n *Node) OnStream(streamID uint64, handler StreamHandler) {
-	n.streamMu.Lock()
-	defer n.streamMu.Unlock()
-	if n.streamHandlers == nil {
-		n.streamHandlers = make(map[uint64]StreamHandler)
-	}
-	if handler == nil {
-		delete(n.streamHandlers, streamID)
-		return
-	}
-	if _, exists := n.streamHandlers[streamID]; exists {
-		log.Printf("minerva: OnStream replacing handler for stream id=%d", streamID)
-	}
-	n.streamHandlers[streamID] = handler
-}
-
-// Persistence returns the backing persistence store.
-func (n *Node) Persistence() persistence.Store {
-	return n.persistence
-}
-
-// --- helpers -------------------------------------------------------------
-
-// parseListenPort extracts the port from a "host:port" listen address. Returns
-// 0 if the address is empty or unparseable (mDNS will still function with
-// port=0 for pure advertisement/discovery).
-func parseListenPort(listen string) int {
-	if listen == "" {
-		return 0
-	}
-	_, portStr, err := net.SplitHostPort(listen)
-	if err != nil {
-		return 0
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil {
-		return 0
-	}
-	return p
-}
-
-// mergeAddresses unions two address lists preserving order of the first.
-func mergeAddresses(existing, incoming []string) []string {
-	seen := make(map[string]struct{}, len(existing)+len(incoming))
-	out := make([]string, 0, len(existing)+len(incoming))
-	for _, a := range existing {
-		if _, ok := seen[a]; ok {
-			continue
-		}
-		seen[a] = struct{}{}
-		out = append(out, a)
-	}
-	for _, a := range incoming {
-		if _, ok := seen[a]; ok {
-			continue
-		}
-		seen[a] = struct{}{}
-		out = append(out, a)
-	}
-	return out
+	return n.swarmNode
 }

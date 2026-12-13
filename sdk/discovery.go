@@ -14,7 +14,7 @@ import (
 	"time"
 
 	rdisc "github.com/bbmumford/reach/discovery"
-	"github.com/bbmumford/whisper"
+	sgossip "github.com/bbmumford/swarm/gossip"
 )
 
 // discoveryInterval is how often a started node asks its discovery layers for
@@ -206,12 +206,12 @@ func (l *hostPortLayer) Discover(ctx context.Context) ([]rdisc.PeerAddress, erro
 	return append([]rdisc.PeerAddress(nil), out...), nil
 }
 
-// pexLayer answers the peers whisper's peer exchange has learned (known is the
+// pexLayer answers the peers the host's peer exchange has learned (known is the
 // PEX manager's KnownPeers): a candidate for each dialable address an entry
 // advertises, keyed by the entry's node ID, and one with no host for an entry
 // that advertises none, so the peer is still recorded.
 type pexLayer struct {
-	known func() []whisper.PEXEntry
+	known func() []sgossip.PEXEntry
 }
 
 // Discover reads the known entries; it never fails.
@@ -233,9 +233,9 @@ func (l pexLayer) Discover(context.Context) ([]rdisc.PeerAddress, error) {
 
 // pexDiscoveryLayer is the PEX layer over m, whose start refreshes this node's
 // own entry (selfID, no addresses) so peers learn of it in their exchanges.
-// Node.Start adds it when EnablePEX is set and the wired whisper engine runs
-// peer exchange.
-func pexDiscoveryLayer(m *whisper.PEXManager, selfID string) discoveryLayer {
+// Node.Start adds it when EnablePEX is set and the host wired its PEX
+// manager (SetPEXManager).
+func pexDiscoveryLayer(m *sgossip.PEXManager, selfID string) discoveryLayer {
 	return discoveryLayer{
 		name: "pex",
 		d:    pexLayer{known: m.KnownPeers},

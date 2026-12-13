@@ -11,54 +11,55 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/minerva/internal/swarmtopic"
 )
 
-// appRegistryTopic is the Whisper topic used for broadcasting app manifests.
+// appRegistryTopic is the swarm topic used for broadcasting app manifests.
 const appRegistryTopic = "minerva.apps"
 
 // AppRegistry is an in-memory, thread-safe index of signed app manifests.
 type AppRegistry struct {
-	index         map[string]*AppManifest
-	mu            sync.RWMutex
-	whisperEngine *whisper.Engine
+	index map[string]*AppManifest
+	mu    sync.RWMutex
+	node  swarmtopic.Node
+	subs  swarmtopic.Subscriptions
 }
 
-// NewAppRegistry creates an empty app registry wired to the given Whisper engine.
-// The engine may be nil if Whisper is not available (local-only mode).
-func NewAppRegistry(engine *whisper.Engine) *AppRegistry {
+// NewAppRegistry creates an empty app registry on the host's swarm node.
+// The node may be nil (local-only mode).
+func NewAppRegistry(node swarmtopic.Node) *AppRegistry {
 	return &AppRegistry{
-		index:         make(map[string]*AppManifest),
-		whisperEngine: engine,
+		index: make(map[string]*AppManifest),
+		node:  node,
 	}
 }
 
-// Start subscribes to the Whisper BroadcastOnly topic for app manifests.
+// Start subscribes to the broadcast topic for app manifests.
 // Incoming manifests are validated and added to the registry automatically.
 func (r *AppRegistry) Start(ctx context.Context) error {
-	if r.whisperEngine == nil {
+	if r.node == nil {
 		return nil
 	}
 
-	// Register the topic as BroadcastOnly.
-	if err := r.whisperEngine.RegisterTopic(appRegistryTopic, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-	}); err != nil {
-		// Topic may already be registered; ignore that error.
-		if _, ok := r.whisperEngine.Registry().Get(appRegistryTopic); !ok {
-			return fmt.Errorf("registry: register whisper topic: %w", err)
-		}
-	}
-
 	// Subscribe to incoming manifests.
-	r.whisperEngine.Subscribe(appRegistryTopic, &appRegistrySubscriber{registry: r})
+	if err := r.subs.Subscribe(r.node, appRegistryTopic, &appRegistrySubscriber{registry: r}); err != nil {
+		return fmt.Errorf("registry: subscribe to the manifest topic: %w", err)
+	}
 	return nil
 }
 
-// Publish signs and broadcasts a manifest via Whisper.
+// Stop releases the manifest subscription Start made on the host's node,
+// which outlives the registry: after Stop no manifest reaches it from the
+// node, and Start refuses to subscribe again. It is safe to call more than
+// once, and before Start.
+func (r *AppRegistry) Stop() {
+	r.subs.Close()
+}
+
+// Publish signs and broadcasts a manifest on the swarm node.
 func (r *AppRegistry) Publish(manifest *AppManifest) error {
-	if r.whisperEngine == nil {
-		return fmt.Errorf("registry: whisper engine not configured")
+	if r.node == nil {
+		return fmt.Errorf("registry: no swarm node configured")
 	}
 
 	data, err := json.Marshal(manifest)
@@ -66,10 +67,10 @@ func (r *AppRegistry) Publish(manifest *AppManifest) error {
 		return fmt.Errorf("registry: marshal manifest: %w", err)
 	}
 
-	return r.whisperEngine.Publish(appRegistryTopic, data)
+	return swarmtopic.Broadcast(r.node, appRegistryTopic, data)
 }
 
-// appRegistrySubscriber implements whisper.Subscriber for incoming app manifests.
+// appRegistrySubscriber implements swarmtopic.Receiver for incoming app manifests.
 type appRegistrySubscriber struct {
 	registry *AppRegistry
 }

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/minerva/internal/swarmtopic"
 )
 
 // AuditVerdict represents the outcome of a community audit.
@@ -134,42 +134,63 @@ func ComputeWeight(w AuditWeight) float64 {
 	return math.Max(0, math.Min(1.0, weight))
 }
 
-// auditTopic is the Whisper topic used for broadcasting audit attestations.
+// auditTopic is the swarm topic used for broadcasting audit attestations.
 const auditTopic = "minerva.audits"
 
 // AuditRegistry stores attestations indexed by AppCID.
 type AuditRegistry struct {
-	mu            sync.RWMutex
-	attestations  map[string][]*AuditAttestation // appCID -> attestations
-	seen          map[string]map[string]bool     // appCID -> set of auditor hex keys
-	whisperEngine *whisper.Engine
+	mu           sync.RWMutex
+	attestations map[string][]*AuditAttestation // appCID -> attestations
+	seen         map[string]map[string]bool     // appCID -> set of auditor hex keys
+	node         swarmtopic.Node
+	subs         swarmtopic.Subscriptions
 }
 
-// NewAuditRegistry creates a new empty audit registry wired to the given Whisper engine.
-// The engine may be nil if Whisper is not available (local-only mode).
-func NewAuditRegistry(engine *whisper.Engine) *AuditRegistry {
+// NewAuditRegistry creates a new empty audit registry on the host's swarm node.
+// The node may be nil (local-only mode).
+func NewAuditRegistry(node swarmtopic.Node) *AuditRegistry {
 	r := &AuditRegistry{
-		attestations:  make(map[string][]*AuditAttestation),
-		seen:          make(map[string]map[string]bool),
-		whisperEngine: engine,
+		attestations: make(map[string][]*AuditAttestation),
+		seen:         make(map[string]map[string]bool),
+		node:         node,
 	}
 
-	// Subscribe to incoming attestations if Whisper is available.
-	if engine != nil {
-		// Register the topic as BroadcastOnly (ignore error if already registered).
-		_ = engine.RegisterTopic(auditTopic, whisper.TopicConfig{
-			Mode: whisper.BroadcastOnly,
-		})
-		engine.Subscribe(auditTopic, &auditSubscriber{registry: r})
-	}
+	// Subscribe to incoming attestations if a node is available. A fresh
+	// Subscriptions is open, so the only refusal is the node's own, and a
+	// registry that hears nothing is still a working local registry.
+	_ = r.subs.Subscribe(node, auditTopic, &auditSubscriber{registry: r})
 
 	return r
+}
+
+// Close releases the registry's subscription on the host's node, which
+// outlives the registry: after Close no attestation reaches it from the node.
+// It is safe to call more than once.
+func (r *AuditRegistry) Close() {
+	r.subs.Close()
 }
 
 // Submit adds a verified attestation to the registry.
 // Returns ErrInvalidSignature if the signature does not verify.
 // Returns ErrDuplicateAttestation if the same auditor already attested this app.
 func (r *AuditRegistry) Submit(a *AuditAttestation) error {
+	if err := r.add(a); err != nil {
+		return err
+	}
+	// Broadcast after add has released r.mu: the node delivers a broadcast
+	// to this node's own subscriber on this goroutine, and that subscriber
+	// takes r.mu.
+	if r.node != nil {
+		if data, err := json.Marshal(a); err == nil {
+			_ = swarmtopic.Broadcast(r.node, auditTopic, data)
+		}
+	}
+	return nil
+}
+
+// add verifies a and stores it unless its auditor already attested its app,
+// holding r.mu only while it checks and stores.
+func (r *AuditRegistry) add(a *AuditAttestation) error {
 	if len(a.AuditorPubKey) == 0 {
 		return ErrMissingKey
 	}
@@ -191,18 +212,10 @@ func (r *AuditRegistry) Submit(a *AuditAttestation) error {
 
 	r.seen[a.AppCID][auditorHex] = true
 	r.attestations[a.AppCID] = append(r.attestations[a.AppCID], a)
-
-	// Broadcast via Whisper if available.
-	if r.whisperEngine != nil {
-		if data, err := json.Marshal(a); err == nil {
-			_ = r.whisperEngine.Publish(auditTopic, data)
-		}
-	}
-
 	return nil
 }
 
-// auditSubscriber implements whisper.Subscriber for incoming audit attestations.
+// auditSubscriber implements swarmtopic.Receiver for incoming audit attestations.
 type auditSubscriber struct {
 	registry *AuditRegistry
 }
@@ -212,8 +225,10 @@ func (s *auditSubscriber) OnBroadcast(_ string, _ string, payload []byte) {
 	if err := json.Unmarshal(payload, &a); err != nil {
 		return
 	}
-	// Submit validates signature and deduplicates; ignore errors.
-	_ = s.registry.Submit(&a)
+	// add verifies the auditor's signature and deduplicates; a refused
+	// attestation is dropped. The broadcast already reached every node its
+	// tree reaches, so a received attestation is not broadcast again.
+	_ = s.registry.add(&a)
 }
 
 // Lookup returns all attestations for the given app CID.

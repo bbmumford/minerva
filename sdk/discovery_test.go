@@ -14,7 +14,7 @@ import (
 	"time"
 
 	rdisc "github.com/bbmumford/reach/discovery"
-	"github.com/bbmumford/whisper"
+	sgossip "github.com/bbmumford/swarm/gossip"
 )
 
 // The browser's DNS answers are host:port strings; each dialable one becomes
@@ -79,8 +79,8 @@ func TestHostPortLayerKeepsAnAnswerForItsTTL(t *testing.T) {
 // Peer exchange yields a candidate per dialable address an entry advertises,
 // and one with no host for an entry with none, so its peer is still recorded.
 func TestPEXLayerAnswersEachAdvertisedAddress(t *testing.T) {
-	l := pexLayer{known: func() []whisper.PEXEntry {
-		return []whisper.PEXEntry{
+	l := pexLayer{known: func() []sgossip.PEXEntry {
+		return []sgossip.PEXEntry{
 			{NodeID: "p1", Addresses: []string{"10.0.0.1:4001", "10.0.0.2:4001"}},
 			{NodeID: "p2"},
 			{NodeID: "p3", Addresses: []string{"not-an-address"}},

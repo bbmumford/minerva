@@ -10,6 +10,12 @@ message CRDTDelta {
     uint64 hlc = 5;
     string nodeId = 6;
     bool tombstone = 7;
+    // writerPubKey is the Ed25519 key of the identity that wrote the delta.
+    bytes writerPubKey = 8;
+    // signature is writerPubKey's signature over the delta's signing bytes
+    // (fields 1-8 and the envelope's appId); a receiver refuses a delta whose
+    // signature does not verify, and one that carries none.
+    bytes signature = 9;
 }
 
 message GossipEnvelope {

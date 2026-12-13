@@ -218,7 +218,7 @@ type RelayAck struct {
 // node runs in "relay" mode (peerRole = RelayRoleRelay) to opt in.
 //
 // The relay is transport-agnostic: it takes a Transport (Minerva's
-// Publish/Subscribe abstraction) rather than raw whisper.Engine, so the
+// Publish/Subscribe abstraction) rather than a node's topic API, so the
 // same code path can be exercised over an in-process LocalBus in tests or
 // over a real mesh in production.
 type MessageRelay struct {

@@ -2,12 +2,11 @@
  * Copyright (c) 2026 Brandon Miller-Mumford.
  * Licensed under the MIT License; see LICENSE.
  *
- * Identity abstraction + pluggable Transport. The messaging subsystem must
- * work both with a real Whisper engine (gossip fan-out, rate limits, all
- * the production goodies) and a pure in-memory bus for testing. Neither
- * case should leak into the higher-level APIs, so we expose a narrow
- * Transport interface and provide two implementations: WhisperTransport
- * and LocalBus.
+ * Identity abstraction + pluggable Transport. The messaging subsystem runs
+ * over a host's swarm node (minerva/sdk's SwarmTransport) and over a pure
+ * in-memory bus for testing. Neither case leaks into the higher-level APIs,
+ * so the package exposes a narrow Transport interface; LocalBus is the
+ * in-memory implementation kept here.
  */
 package messaging
 
@@ -17,7 +16,6 @@ import (
 	"sync"
 
 	"github.com/bbmumford/minerva/identity"
-	"github.com/bbmumford/whisper"
 )
 
 // Identity captures the minimum an author needs to send signed messages.
@@ -58,11 +56,11 @@ func (k *KeypairIdentity) Public() ed25519.PublicKey { return k.KP.PublicKey }
 // Private returns the Ed25519 private key.
 func (k *KeypairIdentity) Private() ed25519.PrivateKey { return k.KP.PrivateKey }
 
-// Transport is a narrow fan-out interface used by every channel. Two
-// implementations ship with the package:
+// Transport is a narrow fan-out interface used by every channel. Its
+// implementations:
 //
-//   - WhisperTransport — wraps a *whisper.Engine and registers each
-//     channel as a BroadcastOnly topic.
+//   - minerva/sdk's SwarmTransport — carries each channel as a topic on
+//     the host's swarm node.
 //   - LocalBus — in-process fan-out, used by tests and intra-process
 //     peers sharing a single Messenger.
 //
@@ -153,131 +151,4 @@ func (b *LocalBus) Close() {
 	defer b.mu.Unlock()
 	b.closed = true
 	b.subs = nil
-}
-
-// --- WhisperTransport ----------------------------------------------------
-
-// WhisperTransport adapts a *whisper.Engine. Topics are registered lazily
-// as BroadcastOnly on first use; subsequent Subscribe calls reuse the same
-// topic registration.
-type WhisperTransport struct {
-	engine *whisper.Engine
-
-	mu     sync.Mutex
-	topics map[string]struct{}
-	subs   map[string][]*whisperSubscriber
-}
-
-// NewWhisperTransport wraps an engine. The caller retains ownership of the
-// engine and is responsible for calling engine.Stop at shutdown.
-func NewWhisperTransport(engine *whisper.Engine) *WhisperTransport {
-	return &WhisperTransport{
-		engine: engine,
-		topics: make(map[string]struct{}),
-		subs:   make(map[string][]*whisperSubscriber),
-	}
-}
-
-// Publish sends payload to topic, lazy-registering the topic if needed.
-func (w *WhisperTransport) Publish(topic string, payload []byte) error {
-	if err := w.ensureTopic(topic); err != nil {
-		return err
-	}
-	return w.engine.Publish(topic, payload)
-}
-
-// Subscribe registers cb for topic. The returned unsubscribe detaches the
-// callback; it cannot un-register the topic from the engine (whisper has
-// no such API), but subsequent messages to topic will be ignored by the
-// detached callback.
-func (w *WhisperTransport) Subscribe(topic string, cb func([]byte)) func() {
-	if err := w.ensureTopic(topic); err != nil {
-		// ensureTopic only errors on genuinely bad topic registrations —
-		// log behaviour is up to the caller; returning a no-op unsub
-		// lets the subscriber pretend they're subscribed to nothing.
-		return func() {}
-	}
-	sub := &whisperSubscriber{cb: cb}
-
-	w.mu.Lock()
-	w.subs[topic] = append(w.subs[topic], sub)
-	w.mu.Unlock()
-
-	w.engine.Subscribe(topic, sub)
-
-	return func() {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		sub.detach()
-		subs := w.subs[topic]
-		for i, s := range subs {
-			if s == sub {
-				w.subs[topic] = append(subs[:i], subs[i+1:]...)
-				break
-			}
-		}
-	}
-}
-
-// ensureTopic registers topic with the engine exactly once per transport
-// instance. It is safe for concurrent callers.
-func (w *WhisperTransport) ensureTopic(topic string) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, ok := w.topics[topic]; ok {
-		return nil
-	}
-	if err := w.engine.RegisterTopic(topic, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-	}); err != nil {
-		// If the engine already registered this topic under a different
-		// identity it returns an error — treat that as "already good".
-		// Any other error bubbles up.
-		if !isAlreadyRegistered(err) {
-			return err
-		}
-	}
-	w.topics[topic] = struct{}{}
-	return nil
-}
-
-// whisperSubscriber adapts a func callback to whisper.Subscriber.
-// detach() swaps in a no-op so the engine's retained pointer becomes inert
-// after Unsubscribe.
-type whisperSubscriber struct {
-	mu sync.Mutex
-	cb func([]byte)
-}
-
-// OnBroadcast implements whisper.Subscriber.
-func (s *whisperSubscriber) OnBroadcast(_topic, _from string, payload []byte) {
-	s.mu.Lock()
-	cb := s.cb
-	s.mu.Unlock()
-	if cb != nil {
-		cb(payload)
-	}
-}
-
-func (s *whisperSubscriber) detach() {
-	s.mu.Lock()
-	s.cb = nil
-	s.mu.Unlock()
-}
-
-// isAlreadyRegistered is a trivial string check — whisper returns an
-// fmt.Errorf with that phrase, and we don't want to depend on its
-// concrete error type.
-func isAlreadyRegistered(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	const needle = "already registered"
-	for i := 0; i+len(needle) <= len(msg); i++ {
-		if msg[i:i+len(needle)] == needle {
-			return true
-		}
-	}
-	return false
 }

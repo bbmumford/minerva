@@ -7,7 +7,7 @@ Licensed under the MIT License; see LICENSE.
 
 **The canonical messaging SDK for apps on the Minerva stack.**
 
-> Related: [Aether](https://github.com/ORBTR/aether) (wire protocol) · [Whisper](https://github.com/aether-protocol/whisper) (topic transport) · [Ledger](https://github.com/bbmumford/ledger) (state directory) · [Mercury](https://github.com/bbmumford/mercury) (marketplace, first consumer)
+> Related: [Aether](https://github.com/ORBTR/aether) (wire protocol) · [Swarm](https://github.com/bbmumford/swarm) (topic transport) · [Ledger](https://github.com/bbmumford/ledger) (state directory) · [Mercury](https://github.com/bbmumford/mercury) (marketplace, first consumer)
 
 ---
 
@@ -25,7 +25,7 @@ There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` 
 |----|-----------------------------------------|------------------------------------------------------------------------|---------------------------------------------------------------------|--------|
 | 1  | Direct 1-to-1 encrypted chat            | 2-member `Conversation`                                                | Double ratchet, session made by each member alone                   | Yes    |
 | 2  | Group messaging (N &ge; 3)              | N-member `Conversation`                                                | Sender-key encryption + ORSet membership                            | Yes    |
-| 3  | Broadcast channels (1 &rarr; many)      | `Broadcast` (publisher) / `SubscribeBroadcast` (consumer)              | Signed records over Whisper `BroadcastOnly` topic                   | Yes    |
+| 3  | Broadcast channels (1 &rarr; many)      | `Broadcast` (publisher) / `SubscribeBroadcast` (consumer)              | Signed records over a swarm topic                                   | Yes    |
 | 4  | Persistent history                      | `Conversation.History(since)`                                          | CRDT-backed `Sequence` + per-message log                            | Yes    |
 | 5  | Signed sender auth                      | Every record signed Ed25519                                            | Author identity key                                                 | Yes    |
 | 6  | Forward secrecy                         | Double-ratchet (2-member only)                                         | X25519 DH ratchet + HKDF chain + ChaCha20-Poly1305 AEAD             | Yes    |
@@ -34,7 +34,7 @@ There is no separate "direct chat" vs. "group chat" primitive. A `Conversation` 
 | 9  | File / blob attachments                 | `Messenger.Attach(ctx, content, mime, filename)`                       | Per-attachment ChaCha20 key + CID + `BlobStore`                     | Yes    |
 | 10 | Typing indicators / presence            | `PresenceChannel`                                                      | LWW-Register with TTL heartbeat                                     | Yes    |
 | 11 | Read receipts / delivery acks           | `ReceiptChannel`                                                       | Signed receipts in ORSet                                            | Yes    |
-| 12 | Store-and-forward relay for offline     | `MessageRelay` via `Messenger.EnableRelay(role)`                       | Ring-buffer per recipient + Whisper replay on peer-online           | Yes    |
+| 12 | Store-and-forward relay for offline     | `MessageRelay` via `Messenger.EnableRelay(role)`                       | Ring-buffer per recipient + replay on peer-online                   | Yes    |
 | 13 | OTR-style deniability                   | &mdash;                                                                | &mdash;                                                             | **No — out of scope; cost &gt; benefit for this protocol** |
 
 ---
@@ -127,9 +127,9 @@ The package is **decoupled from any specific wire**. Everything flows through th
 | Transport         | Use                               | Notes |
 |-------------------|-----------------------------------|-------|
 | `LocalBus`        | Unit / integration tests          | In-process channel fan-out; no network, no crypto costs. Used in every `*_test.go` file in this package. |
-| `WhisperTransport`| Production                        | Sits on top of the Whisper topic bus — `BroadcastOnly` mode for `Broadcast`, standard gossip for `Conversation` / presence / receipts. |
+| `sdk.SwarmTransport` | Production                  | In minerva/sdk: carries each channel as a topic on the host's swarm node (`swarm.Node`); a browser's node reaches the mesh through its relay host. |
 
-Because the Messenger only ever speaks `Transport`, swapping Whisper for a different topic layer (or plugging a mock for fuzz testing) is a one-line change.
+Because the Messenger only ever speaks `Transport`, swapping the swarm node for a different topic layer (or plugging a mock for fuzz testing) is a one-line change.
 
 ---
 

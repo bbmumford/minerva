@@ -22,14 +22,20 @@ const (
 )
 
 type CRDTDelta struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Collection    string                 `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
-	CrdtType      int32                  `protobuf:"varint,2,opt,name=crdtType,proto3" json:"crdtType,omitempty"`
-	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
-	Value         []byte                 `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
-	Hlc           uint64                 `protobuf:"varint,5,opt,name=hlc,proto3" json:"hlc,omitempty"`
-	NodeId        string                 `protobuf:"bytes,6,opt,name=nodeId,proto3" json:"nodeId,omitempty"`
-	Tombstone     bool                   `protobuf:"varint,7,opt,name=tombstone,proto3" json:"tombstone,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Collection string                 `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
+	CrdtType   int32                  `protobuf:"varint,2,opt,name=crdtType,proto3" json:"crdtType,omitempty"`
+	Key        string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	Value      []byte                 `protobuf:"bytes,4,opt,name=value,proto3" json:"value,omitempty"`
+	Hlc        uint64                 `protobuf:"varint,5,opt,name=hlc,proto3" json:"hlc,omitempty"`
+	NodeId     string                 `protobuf:"bytes,6,opt,name=nodeId,proto3" json:"nodeId,omitempty"`
+	Tombstone  bool                   `protobuf:"varint,7,opt,name=tombstone,proto3" json:"tombstone,omitempty"`
+	// writerPubKey is the Ed25519 key of the identity that wrote the delta.
+	WriterPubKey []byte `protobuf:"bytes,8,opt,name=writerPubKey,proto3" json:"writerPubKey,omitempty"`
+	// signature is writerPubKey's signature over the delta's signing bytes
+	// (fields 1-8 and the envelope's appId); a receiver refuses a delta whose
+	// signature does not verify, and one that carries none.
+	Signature     []byte `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,6 +119,20 @@ func (x *CRDTDelta) GetTombstone() bool {
 	return false
 }
 
+func (x *CRDTDelta) GetWriterPubKey() []byte {
+	if x != nil {
+		return x.WriterPubKey
+	}
+	return nil
+}
+
+func (x *CRDTDelta) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
 type GossipEnvelope struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AppId         string                 `protobuf:"bytes,1,opt,name=appId,proto3" json:"appId,omitempty"`
@@ -185,7 +205,7 @@ var File_gossip_proto_gossip_proto protoreflect.FileDescriptor
 
 const file_gossip_proto_gossip_proto_rawDesc = "" +
 	"\n" +
-	"\x19gossip/proto/gossip.proto\x12\x11minerva.gossip.v1\"\xb7\x01\n" +
+	"\x19gossip/proto/gossip.proto\x12\x11minerva.gossip.v1\"\xf9\x01\n" +
 	"\tCRDTDelta\x12\x1e\n" +
 	"\n" +
 	"collection\x18\x01 \x01(\tR\n" +
@@ -195,7 +215,9 @@ const file_gossip_proto_gossip_proto_rawDesc = "" +
 	"\x05value\x18\x04 \x01(\fR\x05value\x12\x10\n" +
 	"\x03hlc\x18\x05 \x01(\x04R\x03hlc\x12\x16\n" +
 	"\x06nodeId\x18\x06 \x01(\tR\x06nodeId\x12\x1c\n" +
-	"\ttombstone\x18\a \x01(\bR\ttombstone\"\x9a\x01\n" +
+	"\ttombstone\x18\a \x01(\bR\ttombstone\x12\"\n" +
+	"\fwriterPubKey\x18\b \x01(\fR\fwriterPubKey\x12\x1c\n" +
+	"\tsignature\x18\t \x01(\fR\tsignature\"\x9a\x01\n" +
 	"\x0eGossipEnvelope\x12\x14\n" +
 	"\x05appId\x18\x01 \x01(\tR\x05appId\x124\n" +
 	"\x06deltas\x18\x02 \x03(\v2\x1c.minerva.gossip.v1.CRDTDeltaR\x06deltas\x12 \n" +

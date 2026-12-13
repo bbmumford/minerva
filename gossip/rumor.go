@@ -11,17 +11,20 @@ import (
 
 	"github.com/bbmumford/minerva/crdt"
 	gossippb "github.com/bbmumford/minerva/gossip/proto"
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/minerva/identity"
+	"github.com/bbmumford/minerva/internal/swarmtopic"
 	"google.golang.org/protobuf/proto"
 )
 
 // RumorPusher listens for local CRDT mutations and pushes them immediately
-// via Whisper's BroadcastOnly topic. This provides sub-second propagation
-// of state changes to all peers, complementing the periodic StatefulMerge
-// delta sync which acts as a consistency backstop.
+// as broadcasts on the swarm node. This provides sub-second propagation of
+// state changes to the peers the broadcast reaches. Every delta it pushes is
+// signed by writer, the minerva identity that wrote it, since a receiver
+// refuses a delta whose writer signature does not verify.
 type RumorPusher struct {
-	engine *whisper.Engine
+	node   swarmtopic.Node
 	appID  string
+	writer *identity.Keypair
 
 	mu      sync.Mutex
 	pending chan rumorItem
@@ -35,11 +38,13 @@ type rumorItem struct {
 	delta      crdt.Delta
 }
 
-// NewRumorPusher creates a RumorPusher bound to the given Whisper engine.
-func NewRumorPusher(engine *whisper.Engine, appID string) *RumorPusher {
+// NewRumorPusher creates a RumorPusher on the host's swarm node whose deltas
+// writer signs; Start refuses to run without a writer that can sign.
+func NewRumorPusher(node swarmtopic.Node, appID string, writer *identity.Keypair) *RumorPusher {
 	return &RumorPusher{
-		engine:  engine,
+		node:    node,
 		appID:   appID,
+		writer:  writer,
 		pending: make(chan rumorItem, 256),
 	}
 }
@@ -57,8 +62,12 @@ func (rp *RumorPusher) PushDelta(collection string, delta crdt.Delta) error {
 }
 
 // Start begins the rumor push loop. It drains the pending queue and publishes
-// each delta as a protobuf GossipEnvelope on the broadcast topic.
+// each delta, signed by the writer, as a protobuf GossipEnvelope on the
+// broadcast topic. Without a writer that can sign it starts nothing.
 func (rp *RumorPusher) Start(ctx context.Context) error {
+	if err := checkWriter(rp.writer); err != nil {
+		return err
+	}
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
 
@@ -94,12 +103,12 @@ func (rp *RumorPusher) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case item := <-rp.pending:
+			d := deltaToProto(item.collection, item.delta)
+			signDelta(rp.appID, d, rp.writer)
 			env := &gossippb.GossipEnvelope{
 				AppId:    rp.appID,
 				SenderId: item.delta.NodeID,
-				Deltas: []*gossippb.CRDTDelta{
-					deltaToProto(item.collection, item.delta),
-				},
+				Deltas:   []*gossippb.CRDTDelta{d},
 			}
 
 			payload, err := proto.Marshal(env)
@@ -107,8 +116,8 @@ func (rp *RumorPusher) run(ctx context.Context) {
 				continue
 			}
 
-			// Publish on the BroadcastOnly topic — Whisper handles fan-out.
-			_ = rp.engine.Publish(topicName, payload)
+			// Broadcast on the rumor topic; the eager tree fans it out.
+			_ = swarmtopic.Broadcast(rp.node, topicName, payload)
 		}
 	}
 }

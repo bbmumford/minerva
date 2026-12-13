@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/minerva/internal/swarmtopic"
 )
 
 // ProposalStatus represents the lifecycle state of a proposal.
@@ -160,7 +160,7 @@ func VerifyVote(v *ProposalVote) bool {
 	return ed25519.Verify(v.VoterPubKey, payload, v.Signature)
 }
 
-// governanceTopic is the Whisper topic used for governance proposals and votes.
+// governanceTopic is the swarm topic used for governance proposals and votes.
 const governanceTopic = "minerva.governance"
 
 // governanceEnvelope wraps either a proposal or vote for wire serialization.
@@ -171,38 +171,44 @@ type governanceEnvelope struct {
 
 // GovernanceRegistry manages protocol proposals and their votes.
 type GovernanceRegistry struct {
-	mu            sync.RWMutex
-	proposals     map[string]*ProtocolProposal
-	votes         map[string][]*ProposalVote // proposalID -> votes
-	voters        map[string]map[string]bool // proposalID -> set of voter keys
-	whisperEngine *whisper.Engine
+	mu        sync.RWMutex
+	proposals map[string]*ProtocolProposal
+	votes     map[string][]*ProposalVote // proposalID -> votes
+	voters    map[string]map[string]bool // proposalID -> set of voter keys
+	node      swarmtopic.Node
+	subs      swarmtopic.Subscriptions
 }
 
 // NewGovernanceRegistry creates a new empty governance registry wired to the
-// given Whisper engine. The engine may be nil for local-only mode.
-func NewGovernanceRegistry(engine *whisper.Engine) *GovernanceRegistry {
+// host's swarm node. The node may be nil for local-only mode.
+func NewGovernanceRegistry(node swarmtopic.Node) *GovernanceRegistry {
 	g := &GovernanceRegistry{
-		proposals:     make(map[string]*ProtocolProposal),
-		votes:         make(map[string][]*ProposalVote),
-		voters:        make(map[string]map[string]bool),
-		whisperEngine: engine,
+		proposals: make(map[string]*ProtocolProposal),
+		votes:     make(map[string][]*ProposalVote),
+		voters:    make(map[string]map[string]bool),
+		node:      node,
 	}
 
-	// Subscribe to incoming governance messages if Whisper is available.
-	if engine != nil {
-		// Governance uses StatefulMerge for consensus convergence, but since
-		// we don't have a StateStore implementation yet, register as BroadcastOnly
-		// to enable propagation. Migration to StatefulMerge is a follow-up.
-		_ = engine.RegisterTopic(governanceTopic, whisper.TopicConfig{
-			Mode: whisper.BroadcastOnly,
-		})
-		engine.Subscribe(governanceTopic, &governanceSubscriber{registry: g})
-	}
+	// Subscribe to incoming governance messages if a node is available.
+	// Proposals and votes are broadcast, so a node away while one travels
+	// misses it.
+	// TODO: publish each proposal and vote into its own keyed slot (proposal
+	// ID, voter) so a node that subscribes later is replayed them.
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a registry that hears nothing is still a working local registry.
+	_ = g.subs.Subscribe(node, governanceTopic, &governanceSubscriber{registry: g})
 
 	return g
 }
 
-// governanceSubscriber implements whisper.Subscriber for incoming governance messages.
+// Close releases the registry's subscription on the host's node, which
+// outlives the registry: after Close no proposal or vote reaches it from the
+// node. It is safe to call more than once.
+func (g *GovernanceRegistry) Close() {
+	g.subs.Close()
+}
+
+// governanceSubscriber implements swarmtopic.Receiver for incoming governance messages.
 type governanceSubscriber struct {
 	registry *GovernanceRegistry
 }
@@ -212,17 +218,29 @@ func (s *governanceSubscriber) OnBroadcast(_ string, _ string, payload []byte) {
 	if err := json.Unmarshal(payload, &env); err != nil {
 		return
 	}
+	// The broadcast already reached every node its tree reaches, so a
+	// received proposal or vote is stored and not broadcast again.
 	if env.Proposal != nil {
-		_ = s.registry.SubmitProposal(env.Proposal)
+		_ = s.registry.addProposal(env.Proposal)
 	}
 	if env.Vote != nil {
-		_ = s.registry.CastVote(env.Vote)
+		_ = s.registry.addVote(env.Vote)
 	}
 }
 
 // SubmitProposal adds a signed proposal to the registry and marks it active.
 // The proposal must have a valid signature and unique ID.
 func (g *GovernanceRegistry) SubmitProposal(p *ProtocolProposal) error {
+	if err := g.addProposal(p); err != nil {
+		return err
+	}
+	g.broadcast(governanceEnvelope{Proposal: p})
+	return nil
+}
+
+// addProposal verifies p and stores it as active unless its ID is held,
+// holding g.mu only while it checks and stores.
+func (g *GovernanceRegistry) addProposal(p *ProtocolProposal) error {
 	if p.ID == "" {
 		return ErrMissingID
 	}
@@ -240,22 +258,37 @@ func (g *GovernanceRegistry) SubmitProposal(p *ProtocolProposal) error {
 	// Mark active on submission.
 	p.Status = StatusActive
 	g.proposals[p.ID] = p
-
-	// Broadcast via Whisper if available.
-	if g.whisperEngine != nil {
-		env := governanceEnvelope{Proposal: p}
-		if data, err := json.Marshal(env); err == nil {
-			_ = g.whisperEngine.Publish(governanceTopic, data)
-		}
-	}
-
 	return nil
+}
+
+// broadcast sends env on the governance topic when a node is available. It
+// runs after the change has released g.mu: the node delivers a broadcast to
+// this node's own subscriber on the caller's goroutine, and that subscriber
+// takes g.mu.
+func (g *GovernanceRegistry) broadcast(env governanceEnvelope) {
+	if g.node == nil {
+		return
+	}
+	if data, err := json.Marshal(env); err == nil {
+		_ = swarmtopic.Broadcast(g.node, governanceTopic, data)
+	}
 }
 
 // CastVote adds a signed vote to the given proposal.
 // The proposal must exist, be active, and voting must not have expired.
 // Each voter may only vote once per proposal.
 func (g *GovernanceRegistry) CastVote(v *ProposalVote) error {
+	if err := g.addVote(v); err != nil {
+		return err
+	}
+	g.broadcast(governanceEnvelope{Vote: v})
+	return nil
+}
+
+// addVote verifies v and stores it on its active, unexpired proposal unless
+// its voter already voted there, holding g.mu only while it checks and
+// stores.
+func (g *GovernanceRegistry) addVote(v *ProposalVote) error {
 	if v.ProposalID == "" {
 		return ErrMissingID
 	}
@@ -287,15 +320,6 @@ func (g *GovernanceRegistry) CastVote(v *ProposalVote) error {
 
 	g.voters[v.ProposalID][voterKey] = true
 	g.votes[v.ProposalID] = append(g.votes[v.ProposalID], v)
-
-	// Broadcast via Whisper if available.
-	if g.whisperEngine != nil {
-		env := governanceEnvelope{Vote: v}
-		if data, err := json.Marshal(env); err == nil {
-			_ = g.whisperEngine.Publish(governanceTopic, data)
-		}
-	}
-
 	return nil
 }
 

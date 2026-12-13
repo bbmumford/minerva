@@ -6,8 +6,8 @@ require (
 	github.com/ORBTR/aether v0.0.118
 	github.com/bbmumford/ledger v0.1.0
 	github.com/bbmumford/reach v0.2.0
-	github.com/bbmumford/swarm v0.2.0
-	github.com/bbmumford/whisper v0.0.20
+	github.com/bbmumford/swarm v0.6.0
+	github.com/gobwas/ws v1.4.0
 	golang.org/x/crypto v0.50.0
 	golang.org/x/sys v0.44.0
 	google.golang.org/protobuf v1.36.11
@@ -19,7 +19,6 @@ require (
 	github.com/go-task/slim-sprig v0.0.0-20230315185526-52ccab3ef572 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
-	github.com/gobwas/ws v1.4.0 // indirect
 	github.com/google/pprof v0.0.0-20250317173921-a4b03ec1a45e // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/klauspost/reedsolomon v1.13.3 // indirect
